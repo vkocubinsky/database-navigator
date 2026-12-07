@@ -14,10 +14,10 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Read-only SQLite/PostgreSQL browsing with a Tkinter interface."""
+"""Read-only PostgreSQL browsing with a Tkinter interface."""
 
 
 __all__ = ["__version__"]
 
 
-__version__ = "0.8.0"
+__version__ = "0.11.0"

@@ -76,7 +76,7 @@ class TableDialog(tk.Toplevel):
         self.open_button = ttk.Button(actions, text='Open', command=self.open_selected, state='disabled')
         self.open_button.pack(side='right')
         ttk.Button(actions, text='Cancel', command=self.destroy).pack(side='right', padx=8)
-        self.search.trace_add('write', self.filter)
+        self._search_trace = self.search.trace_add('write', self.filter)
         self.table_list.bind('<<TreeviewSelect>>', self.update_open)
         self.table_list.bind('<Double-1>', self.double_click)
         self.table_list.bind('<Return>', self.open_selected)
@@ -171,3 +171,8 @@ class TableDialog(tk.Toplevel):
         self.table_list.state(['!disabled'])
         self.status.set(str(error))
         self.update_open()
+
+    def destroy(self):
+        self.search.trace_remove('write', self._search_trace)
+        super().destroy()
+        self.search = self.status = None

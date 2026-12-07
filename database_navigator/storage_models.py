@@ -17,6 +17,7 @@
 """Immutable values persisted in the local application database."""
 
 from dataclasses import dataclass
+import re
 from typing import Literal
 
 from .metadata_models import Relationship, TableRef
@@ -31,6 +32,17 @@ def _validate_column_position(model, schema_name, table_name, column_name, posit
             raise ValueError('Stored column names must be nonempty strings without NUL.')
     if type(position) is not int or position < 0:
         raise ValueError('Column position must be a nonnegative integer.')
+
+
+@dataclass(frozen=True)
+class TableSettings:
+    table: TableRef
+    columns: tuple[str, ...]
+    order: tuple[tuple[str, str], ...]
+    direction: str | None
+    links: tuple["NavigationDefault", ...]
+    columns_error: str = ''
+    order_error: str = ''
 
 
 @dataclass(frozen=True)
@@ -79,22 +91,17 @@ class NavigationDefault:
     """Identifier of a selected link within one browsing table and direction."""
 
     direction: Literal['parent', 'child']
-    origin: Literal['database', 'user_defined']
-    relationship_id: int | None
-    constraint_name: str | None
+    relationship_name: str
     child_table: TableRef | None
 
     def __post_init__(self):
-        if self.direction not in ('parent', 'child') or self.origin not in ('database', 'user_defined'):
-            raise ValueError('Invalid navigation direction or relationship origin.')
-        needs_child_table = self.origin == 'database' and self.direction == 'child'
-        if (self.child_table is not None) != needs_child_table:
-            raise ValueError('Only database Child selections require the declaring table.')
-        if (self.relationship_id is None) == (self.constraint_name is None):
-            raise ValueError('A selection requires exactly one relationship ID or constraint name.')
-        if self.relationship_id is not None:
-            minimum = 1 if self.origin == 'user_defined' else 0
-            if type(self.relationship_id) is not int or self.relationship_id < minimum:
-                raise ValueError('Invalid relationship ID.')
-        elif self.origin == 'user_defined' or not self.constraint_name:
-            raise ValueError('Only database selections can use a constraint name.')
+        if self.direction not in ('parent', 'child'):
+            raise ValueError('Invalid navigation direction.')
+        if (self.child_table is not None) != (self.direction == 'child'):
+            raise ValueError('Child selections require the declaring table.')
+        name = self.relationship_name
+        if not isinstance(name, str) or not (
+            (name.startswith('pg:') and name[3:] and '\0' not in name)
+            or re.fullmatch(r'custom:[1-9][0-9]*', name)
+        ):
+            raise ValueError('Invalid remembered relationship name.')

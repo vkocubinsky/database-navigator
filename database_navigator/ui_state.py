@@ -17,7 +17,9 @@
 """UI-owned browsing state, usable without creating Tk widgets."""
 
 from dataclasses import dataclass, field
-from .navigation import Query, NavigationLink
+
+from .query import Query
+from .relationships import NavigationLink
 
 
 __all__ = ["BrowsingState", "Visit", "NavigationDefaults"]

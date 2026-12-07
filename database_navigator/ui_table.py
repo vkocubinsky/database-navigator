@@ -19,7 +19,30 @@
 from tkinter import ttk
 
 
-__all__ = ["DataTable"]
+__all__ = ["DataTable", "add_scrollbars", "show_relationship_rows"]
+
+
+def add_scrollbars(frame, widget):
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(0, weight=1)
+    y = ttk.Scrollbar(frame, orient='vertical', command=widget.yview)
+    x = ttk.Scrollbar(frame, orient='horizontal', command=widget.xview)
+    widget.configure(xscrollcommand=x.set, yscrollcommand=y.set)
+    widget.grid(row=0, column=0, sticky='nsew')
+    y.grid(row=0, column=1, sticky='ns')
+    x.grid(row=1, column=0, sticky='ew')
+
+
+def show_relationship_rows(tree, rows):
+    """Size the relationship column so its scrollbar can reach the longest mapping."""
+    tree.delete(*tree.get_children())
+    font = ttk.Style(tree).lookup('Treeview', 'font') or 'TkDefaultFont'
+    width = 160
+    for identifier, notation in rows:
+        tree.insert('', 'end', iid=str(identifier), values=(notation,))
+        pixels = tree.tk.getint(tree.tk.call('font', 'measure', font, notation))
+        width = max(width, pixels + 16)
+    tree.column('relationship', width=width, minwidth=width)
 
 
 class DataTable(ttk.Frame):

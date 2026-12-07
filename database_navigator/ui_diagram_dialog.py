@@ -24,14 +24,13 @@ __all__ = ["DiagramDialog"]
 
 
 class DiagramDialog(tk.Toplevel):
-    def __init__(self, parent, select, table_key):
+    def __init__(self, parent, select):
         super().__init__(parent)
         self.title('Relationship diagram')
         self.geometry('1000x680')
         self.minsize(600, 400)
         self.transient(parent.winfo_toplevel())
         self.select = select
-        self.table_key = table_key
         self.snapshot = None
         self.selected = None
         self.master_identity = None
@@ -125,8 +124,8 @@ class DiagramDialog(tk.Toplevel):
         horizontal, vertical = self.tk.call('tk::PreciseScrollDeltas', event.delta)
         return self._scroll(-int(horizontal), -int(vertical))
 
-    def _text(self, x, y, text, *, width=240, bold=False, tags=()):
-        item = self.canvas.create_text(x, y, text=text, anchor='nw', width=width,
+    def _text(self, x, y, text, *, bold=False, tags=()):
+        item = self.canvas.create_text(x, y, text=text, anchor='nw', width=240,
                                        fill='#233247', tags=tags,
                                        font=('TkDefaultFont', 11, 'bold' if bold else 'normal'))
         return self.canvas.bbox(item)[3] - y
@@ -175,12 +174,11 @@ class DiagramDialog(tk.Toplevel):
     def draw(self):
         c = self.canvas
         c.delete('all')
-        master_key = self.table_key(*self.master_identity)
         groups = {'parent': {}, 'child': {}}
         self_links = []
         for index, link in enumerate(self.links):
-            key = self.table_key(link.schema, link.table)
-            if key == master_key:
+            key = (link.schema, link.table)
+            if key == self.master_identity:
                 self_links.append(index)
             else:
                 groups[link.direction].setdefault(key, []).append(index)
@@ -212,8 +210,8 @@ class DiagramDialog(tk.Toplevel):
                 y = labels(y) + 12
             for x, indices in zip(positions, entries):
                 link = self.links[indices[0]]
-                title = f'{link.schema or self.master_identity[0]}.{link.table}'
-                end = self._card(x, y, title, self.table_key(link.schema, link.table))
+                title = link.display_table
+                end = self._card(x, y, title, (link.schema, link.table))
                 bottom = max(bottom, end)
                 for port, index in enumerate(indices):
                     anchors.append((index, x + 270 * (port + 1) / (len(indices) + 1),
@@ -239,7 +237,7 @@ class DiagramDialog(tk.Toplevel):
                           master_x + 290, end, master_x + 270, end,
                           arrow='last', width=2, tags=(tag, 'relationship', 'self-loop'))
             loop_bottom = end + 12
-        master_bottom = self._card(master_x, master_top, f'Master table\n{master_title}', master_key,
+        master_bottom = self._card(master_x, master_top, f'Master table\n{master_title}', self.master_identity,
                                    master=True, minimum_bottom=loop_bottom)
         child_top = master_bottom + 60
         bottom, child_ports = row('child', child_top)

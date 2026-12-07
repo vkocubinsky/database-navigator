@@ -19,20 +19,17 @@
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from .ui_table import show_relationship_rows
 from .metadata_models import Relationship, TableRef
 
 
 __all__ = ["RelationshipDialog"]
 
 
-def notation(key):
-    return (f"{key.child_table.schema}.{key.child_table.name}({', '.join(key.child_key)}) → "
-            f"{key.parent_table.schema}.{key.parent_table.name}({', '.join(key.parent_key)})")
-
-
 class RelationshipDialog(tk.Toplevel):
-    def __init__(self, parent, controller):
+    def __init__(self, parent, controller, *, selected=None):
         super().__init__(parent)
+        self.withdraw()
         self.controller = controller
         self.records = {}
         self.identifier = None
@@ -41,21 +38,22 @@ class RelationshipDialog(tk.Toplevel):
         self.columns = ((), ())
         self.controls = []
         self.title(f'Custom relationships — {controller.model}')
-        self.transient(parent.winfo_toplevel())
-        self.geometry('880x680')
-        self.minsize(720, 600)
+        owner = parent.winfo_toplevel()
+        self.transient(owner)
         self.protocol('WM_DELETE_WINDOW', self.cancel)
         self.bind('<Escape>', lambda event: self.cancel())
         body = ttk.Frame(self, padding=12)
         body.pack(fill='both', expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(2, weight=1)
+        body.rowconfigure(4, weight=1)
         ttk.Label(body, text=f'Custom relationships for model: {controller.model}',
-                  font=('TkDefaultFont', 12, 'bold')).pack(anchor='w')
+                  font=('TkDefaultFont', 12, 'bold')).grid(row=0, column=0, sticky='w')
         ttk.Label(body, text='Stored locally and used in both directions. Database foreign keys are unchanged.'
-                  ).pack(anchor='w', pady=(4, 8))
-        self.relationships = self.tree(body, ('relationship',), ('Relationship',), 5)
-        self.relationships.column('relationship', width=800)
+                  ).grid(row=1, column=0, sticky='w', pady=(4, 8))
+        self.relationships = self.tree(body, ('relationship',), ('Relationship',), height=5, row=2)
         actions = ttk.Frame(body)
-        actions.pack(fill='x', pady=6)
+        actions.grid(row=3, column=0, sticky='ew', pady=6)
         self.button(actions, 'Add', self.new)
         self.edit_button = self.button(actions, 'Edit', self.edit)
         self.delete_button = self.button(actions, 'Delete', self.delete)
@@ -65,11 +63,14 @@ class RelationshipDialog(tk.Toplevel):
 
         self.editor_title = tk.StringVar()
         editor = ttk.LabelFrame(body, text='Relationship definition', padding=10)
-        editor.pack(fill='both', expand=True, pady=6)
-        ttk.Label(editor, textvariable=self.editor_title).pack(anchor='w')
+        editor.grid(row=4, column=0, sticky='nsew', pady=6)
+        editor.columnconfigure(0, weight=1)
+        editor.rowconfigure(3, weight=1)
+        ttk.Label(editor, textvariable=self.editor_title).grid(row=0, column=0, sticky='w')
         endpoints = ttk.Frame(editor)
-        endpoints.pack(fill='x', pady=6)
+        endpoints.grid(row=1, column=0, sticky='ew', pady=6)
         self.endpoints = []
+        self._endpoint_traces = []
         for index, label in enumerate(('Child table', 'Parent table')):
             frame = ttk.Frame(endpoints)
             frame.grid(row=0, column=index, sticky='ew', padx=(0, 12) if index == 0 else 0)
@@ -82,19 +83,19 @@ class RelationshipDialog(tk.Toplevel):
                 entry = ttk.Entry(frame, textvariable=variable)
                 entry.grid(row=row, column=1, sticky='ew', pady=2)
                 self.controls.append((entry, 'normal'))
-                variable.trace_add('write', self.invalidate_columns)
+                trace = variable.trace_add('write', self.invalidate_columns)
+                self._endpoint_traces.append((variable, trace))
                 variables.append(variable)
             frame.columnconfigure(1, weight=1)
             self.endpoints.append(variables)
         load_bar = ttk.Frame(editor)
-        load_bar.pack(fill='x')
+        load_bar.grid(row=2, column=0, sticky='ew')
         self.button(load_bar, 'Load columns', self.load_columns)
-        ttk.Label(load_bar, text=('Blank schema uses the connection search path.' if controller.supports_schemas else
-                                 'Use schema main. Enter table names without SQL quotes.')
+        ttk.Label(load_bar, text='Blank schema uses the connection search path.'
                   ).pack(side='left', padx=6)
-        self.pairs = self.tree(editor, ('child', 'parent'), ('Child column', 'Parent column'), 4)
+        self.pairs = self.tree(editor, ('child', 'parent'), ('Child column', 'Parent column'), height=4, row=3)
         selectors = ttk.Frame(editor)
-        selectors.pack(fill='x', pady=6)
+        selectors.grid(row=4, column=0, sticky='ew', pady=6)
         self.column_vars = [tk.StringVar(), tk.StringVar()]
         self.combos = []
         for variable in self.column_vars:
@@ -104,25 +105,45 @@ class RelationshipDialog(tk.Toplevel):
         self.pair_add = self.button(selectors, 'Add pair', self.add_pair)
         self.pair_update = self.button(selectors, 'Update pair', self.update_pair)
         pair_actions = ttk.Frame(editor)
-        pair_actions.pack(fill='x')
+        pair_actions.grid(row=5, column=0, sticky='ew')
         self.button(pair_actions, 'Remove pair', self.remove_pair)
         self.button(pair_actions, 'Move up', lambda: self.move_pair(-1))
         self.button(pair_actions, 'Move down', lambda: self.move_pair(1))
         self.pairs.bind('<<TreeviewSelect>>', self.select_pair)
         self.error = tk.StringVar()
-        ttk.Label(body, textvariable=self.error, wraplength=820).pack(fill='x', pady=6)
+        ttk.Label(body, textvariable=self.error, wraplength=820).grid(row=5, column=0, sticky='ew', pady=6)
         footer = ttk.Frame(body)
-        footer.pack(fill='x')
+        footer.grid(row=6, column=0, sticky='ew')
         self.save_button = self.button(footer, 'Save relationship', self.save)
         self.button(footer, 'Close', self.cancel)
         self.new()
-        self.reload()
+        self._place_over(owner)
+        self.reload(selected)
         self.grab_set()
 
+    def _place_over(self, owner):
+        self.update_idletasks()
+        if owner.state() == 'zoomed':
+            # The maximized owner gives us the work area on its own monitor.
+            left, top = owner.winfo_x(), owner.winfo_y()
+            max_width, max_height = owner.winfo_width(), owner.winfo_height()
+        else:
+            left, top = self.winfo_vrootx(), self.winfo_vrooty()
+            max_width, max_height = self.maxsize()
+        self.minsize(min(720, max_width), min(600, max_height))
+        width = min(max(880, self.winfo_reqwidth()), max_width)
+        height = min(max(600, self.winfo_reqheight()), max_height)
+        x = owner.winfo_x() + (owner.winfo_width() - width) // 2
+        y = owner.winfo_y() + (owner.winfo_height() - height) // 2
+        x = max(left, min(x, left + max_width - width))
+        y = max(top, min(y, top + max_height - height))
+        self.geometry(f'{width}x{height}+{x}+{y}')
+        self.deiconify()
+
     @staticmethod
-    def tree(parent, columns, headings, height):
+    def tree(parent, columns, headings, height, row):
         frame = ttk.Frame(parent)
-        frame.pack(fill='both', expand=True, pady=(6, 0))
+        frame.grid(row=row, column=0, sticky='nsew', pady=(6, 0))
         tree = ttk.Treeview(frame, columns=columns, show='headings', selectmode='browse', height=height)
         for column, heading in zip(columns, headings):
             tree.heading(column, text=heading)
@@ -173,11 +194,10 @@ class RelationshipDialog(tk.Toplevel):
             return
         def ready(records):
             self.records = {record.id: record for record in records}
-            self.relationships.delete(*self.relationships.get_children())
-            for record in records:
-                self.relationships.insert('', 'end', iid=str(record.id), values=(notation(record.relationship),))
+            show_relationship_rows(self.relationships, ((r.id, r.relationship.notation()) for r in records))
             if selected in self.records:
                 self.relationships.selection_set(str(selected))
+                self.relationships.focus(str(selected))
                 self.relationships.see(str(selected))
             self.update_controls()
         self.run(self.controller.list_relationships, (), ready, 'Loading custom relationships…')
@@ -196,7 +216,7 @@ class RelationshipDialog(tk.Toplevel):
         schema, table = self.controller.child
         self.endpoints[0][0].set(schema or '')
         self.endpoints[0][1].set(table)
-        self.endpoints[1][0].set(schema or ('' if self.controller.supports_schemas else 'main'))
+        self.endpoints[1][0].set(schema or '')
         self.endpoints[1][1].set('')
         self.pairs.delete(*self.pairs.get_children())
         for variable in self.column_vars:
@@ -321,7 +341,7 @@ class RelationshipDialog(tk.Toplevel):
         identifier = int(selected[0])
         if not messagebox.askyesno('Delete custom relationship',
                                   f'Delete this declaration from the current model?\n\n'
-                                  f'{notation(self.records[identifier].relationship)}', parent=self):
+                                  f'{self.records[identifier].relationship.notation()}', parent=self):
             return
         def deleted(_):
             if self.identifier == identifier:
@@ -332,3 +352,12 @@ class RelationshipDialog(tk.Toplevel):
     def cancel(self):
         if not self.busy:
             self.destroy()
+
+    def destroy(self):
+        for variable, trace in self._endpoint_traces:
+            variable.trace_remove('write', trace)
+        self._endpoint_traces.clear()
+        super().destroy()
+        self.endpoints.clear()
+        self.column_vars.clear()
+        self.editor_title = self.error = None

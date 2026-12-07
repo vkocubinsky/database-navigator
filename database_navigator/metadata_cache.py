@@ -18,8 +18,6 @@
 
 from threading import Lock
 
-from .metadata_models import TableRef
-
 
 __all__ = ["MetadataCache"]
 
@@ -32,6 +30,7 @@ class MetadataCache:
         self._table_list = {}
         self._tables = {}
         self._details = {}
+        self._declarations = {}
 
     @property
     def generation(self):
@@ -45,6 +44,7 @@ class MetadataCache:
             self._table_list.clear()
             self._tables.clear()
             self._details.clear()
+            self._declarations.clear()
 
     def _read(self, cache, key, generation, discover):
         with self._lock:
@@ -57,23 +57,25 @@ class MetadataCache:
                     cache[key] = value
         return value
 
-    @staticmethod
-    def _key(session, ref):
-        identity = session.dialect.identifier_key
-        return TableRef(identity(ref.schema), identity(ref.name))
-
     def list_tables(self, session, generation):
         return self._read(self._table_list, None, generation, session.list_tables)
+
+    def declarations(self, settings, generation):
+        return self._read(self._declarations, None, generation, settings.relationship_keys)
 
     def resolve_table(self, session, table, generation):
         return self._read(self._aliases, table, generation, lambda: session.resolve(table))
 
+    def cached_ref(self, table):
+        with self._lock:
+            return self._aliases.get(table)
+
     def table(self, session, ref, generation):
-        return self._read(self._tables, self._key(session, ref), generation,
+        return self._read(self._tables, ref, generation,
                           lambda: session.table(ref))
 
     def details(self, session, ref, generation):
-        key = self._key(session, ref)
+        key = ref
         details = self._read(self._details, key, generation, lambda: session.details(ref))
         with self._lock:
             if generation == self._generation:

@@ -14,23 +14,25 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Navigation queries and backend workflows, independent of UI browsing state."""
+"""Asynchronous navigation and worker-owned data access workflows, independent of UI browsing state."""
 
-from dataclasses import dataclass, replace
+from contextlib import closing, nullcontext
+from dataclasses import replace
 from fnmatch import fnmatchcase
 from concurrent.futures import Future
-from collections.abc import Mapping, Sequence
-from typing import Literal
+from itertools import count
+from threading import Lock
 
-from .connection import select_backend
 from .metadata_models import Relationship, Table, TableDetails, TableRef, TableSummary
 from .metadata_cache import MetadataCache
-from .query import (Query, base_table_for_query, column_values, derived_reference,
-                    parse_table, primary_key_values, validate_limit)
+from .query import (Query, QueryGenerator, base_table_for_query, derived_reference,
+                    parse_table, postgres_identifier, primary_key_values, qualified_table, validate_limit)
+from .relationships import NavigationLink, default_link_index, merge_relationships, navigation_links
 from .storage import ApplicationStore, DEFAULT_DATABASE, validate_relationship, validate_application_database
-from .storage_models import NavigationDefault, StoredRelationship
-from .worker import DatabasePool
-from .contracts import DatabaseBackend, DatabaseDialect
+from .storage_models import StoredRelationship
+from .worker import DatabaseWorkers, worker_steps
+from .connection_settings import profile_conninfo
+from .database import PostgreSQLDataAccess, test_profile_connection
 
 
 __all__ = [
@@ -41,7 +43,7 @@ __all__ = [
     "QueryGenerator",
     "DEFAULT_DATABASE",
     "open_navigation",
-    "create_backend",
+    "validate_application_database",
     "filter_tables",
     "navigation_links",
     "default_link_index",
@@ -52,73 +54,6 @@ __all__ = [
     "base_table_for_query",
     "primary_key_values",
 ]
-
-
-@dataclass(frozen=True)
-class NavigationLink:
-    """A structural relationship viewed from one endpoint for browsing."""
-
-    relationship: Relationship
-    direction: Literal['parent', 'child']
-    show_schema: bool = True
-
-    def __post_init__(self):
-        if self.direction not in ('parent', 'child'):
-            raise ValueError('Unknown navigation direction.')
-
-    @property
-    def ref(self):
-        return self.relationship.parent_table if self.direction == 'parent' else self.relationship.child_table
-
-    @property
-    def table(self):
-        return self.ref.name
-
-    @property
-    def schema(self):
-        return self.ref.schema
-
-    @property
-    def columns(self):
-        key = self.relationship
-        return key.parent_key if self.direction == 'parent' else key.child_key
-
-    @property
-    def selected_columns(self):
-        key = self.relationship
-        return key.child_key if self.direction == 'parent' else key.parent_key
-
-    @property
-    def selection(self) -> NavigationDefault:
-        key = self.relationship
-        child = key.child_table if key.origin == 'database' and self.direction == 'child' else None
-        return NavigationDefault(self.direction, key.origin, key.relationship_id, key.name, child)
-
-    @property
-    def display_table(self):
-        # Labels are not SQL; display even names rejected by query generation.
-        return f'{self.schema}.{self.table}' if self.show_schema else self.table
-
-    def notation(self, selected_table):
-        """Keep the linked table first; point from the child key to the parent key."""
-        arrow = '←' if self.direction == 'parent' else '→'
-        return (f"{self.display_table}({', '.join(self.columns)}) {arrow} "
-                f"{selected_table}({', '.join(self.selected_columns)})")
-
-
-def navigation_links(details, *, show_schema=True):
-    """Project table relationships into parent/child navigation choices."""
-    links = [NavigationLink(key, 'parent', show_schema) for key in details.parent_relationships]
-    links += [NavigationLink(key, 'child', show_schema) for key in details.child_relationships]
-    # Database constraints take precedence over additional local declarations.
-    return sorted(links, key=lambda link: link.relationship.origin != 'database')
-
-
-def default_link_index(links, value):
-    """Restore a saved identifier against the current table's discovered links."""
-    if not isinstance(value, NavigationDefault):
-        return None
-    return next((index for index, link in enumerate(links) if link.selection == value), None)
 
 
 def filter_tables(tables, search):
@@ -133,419 +68,343 @@ def filter_tables(tables, search):
     return tuple(table for table in tables if matches(table))
 
 
-def related_query(table, columns, values, limit, placeholder, projection='*', order=''):
-    """Build the bound statement for a prepared navigation query."""
-    validate_limit(limit)
-    predicates = ' AND '.join(f'{name} = {placeholder}' for name in columns)
-    where = f' WHERE {predicates}' if columns else ''
-    return (f'SELECT {projection} FROM {table}{where}{order} LIMIT {placeholder}',
-            (*values, limit))
-
-
-def navigation_query(table, columns, values, limit, placeholder, literal, projection='*', order='', *,
-                     table_ref=None):
-    validate_limit(limit)
-    display = ' and '.join(f'{name} = {literal(value)}' for name, value in zip(columns, values))
-    preview = f'select {projection}\nfrom {table}'
-    if columns:
-        preview += f'\nwhere {display}'
-    if order:
-        preview += '\n' + order.lstrip()
-    preview += f'\nlimit {limit};'
-    statement, parameters = related_query(table, columns, values, limit, placeholder, projection, order)
-    return Query(preview, statement, parameters, table_ref)
-
-
-class QueryGenerator:
-    """Generate bound queries from typed row values, column names, and sort terms; no I/O."""
-
-    def __init__(self, dialect: DatabaseDialect):
-        self.dialect = dialect
-
-    def _ref(self, table):
-        return table.ref if isinstance(table, Table) else table
-
-    def _same_table(self, left, right):
-        identity = self.dialect.identifier_key
-        return (identity(left.schema), identity(left.name)) == (identity(right.schema), identity(right.name))
-
-    def _options(self, ref, columns, order):
-        if isinstance(columns, str) or isinstance(order, str):
-            raise ValueError('Supply a sequence of column names and a sequence of sort terms.')
-
-        def render(name, seen):
-            sql = self.dialect.sql_column(ref, name)
-            key = self.dialect.identifier_key(name)
-            if key in seen:
-                raise ValueError('Choose each column only once.')
-            seen.add(key)
-            return sql
-
-        projected = set()
-        sorted_names = set()
-        projection = ', '.join(render(name, projected) for name in columns) or '*'
-        terms = []
-        for name, direction in order:
-            if direction not in ('ASC', 'DESC'):
-                raise ValueError('Sort direction must be ASC or DESC.')
-            terms.append(f'{render(name, sorted_names)} {direction}')
-        return projection, ' order by ' + ', '.join(terms) if terms else ''
-
-    def query_for_relationship(
-        self, table: Table | TableRef, row: Mapping[str, object], link: NavigationLink, *,
-        columns: Sequence[str], order: Sequence[tuple[str, str]], limit: int,
-    ) -> Query:
-        source = link.relationship.child_table if link.direction == 'parent' else link.relationship.parent_table
-        if not self._same_table(self._ref(table), source):
-            raise ValueError('Selected table does not match the relationship traversal.')
-        values = column_values(link.selected_columns, tuple(row), tuple(row.values()),
-                               self.dialect.identifier_key)
-        return self._query(link.ref, link.columns, values, columns, order, limit)
-
-    def query_for_table(
-        self, table: Table | TableRef, *,
-        columns: Sequence[str], order: Sequence[tuple[str, str]], limit: int,
-    ) -> Query:
-        return self._query(self._ref(table), (), (), columns, order, limit)
-
-    def query_for_primary_key(
-        self, table: Table | TableRef, row: Mapping[str, object], primary_key: tuple[str, ...], *,
-        columns: Sequence[str], order: Sequence[tuple[str, str]], limit: int,
-    ) -> Query:
-        ref = self._ref(table)
-        values = primary_key_values(primary_key, tuple(row), tuple(row.values()),
-                                    self.dialect.identifier_key)
-        return self._query(ref, primary_key, values, columns, order, limit)
-
-    def _query(self, ref, names, values, columns, order, limit):
-        projection, ordering = self._options(ref, columns, order)
-        return navigation_query(
-            self.dialect.sql_table(ref),
-            tuple(self.dialect.sql_column(ref, name) for name in names), values,
-            limit, self.dialect.placeholder, self.dialect.sql_literal, projection, ordering, table_ref=ref)
-
-
-def _table_key(dialect, schema, table):
-    return dialect.identifier_key(schema or dialect.default_schema), dialect.identifier_key(table)
-
-
 class Navigation:
-    """Asynchronous navigation workflows using worker-owned backend sessions."""
+    """Asynchronous navigation with independent PostgreSQL and application settings workers."""
 
-    def __init__(self, database_backend: DatabaseBackend, *, model=None, application_database=DEFAULT_DATABASE):
-        if model is not None:
-            validate_configuration(database_backend, model, application_database)
-        self._database_backend = database_backend
+    def __init__(self, data_access: PostgreSQLDataAccess | None, *, model=None, application_database=DEFAULT_DATABASE):
+        validate_configuration(model, application_database)
         self.model = model
-        self.label = database_backend.label
-        self.supports_schemas = database_backend.dialect.supports_schemas
+        self.application_database = application_database
+        self.profile_name = None
+        self._next_connection = None
+        self._switch_lock = Lock()
+        self.label = data_access.label if data_access is not None else 'Disconnected'
         self._metadata = MetadataCache()
-        session_factory = lambda: NavigationSession(
-            database_backend.new_session(), model, application_database, metadata=self._metadata)
-        self._pool = DatabasePool(session_factory)
+        self._send_numbers = count(1)
 
-    def close(self):
-        """Cancel queued work without waiting; workers close their own connections."""
-        self._pool.close()
+        def postgres_session():
+            return nullcontext(_PostgresSession(data_access, self._metadata))
+
+        def settings_session():
+            return closing(_SettingsSession(model, application_database))
+
+        self._postgres = DatabaseWorkers(postgres_session, on_closed=data_access.close if data_access else None, name='postgres')
+        self._sqlite = DatabaseWorkers(settings_session, max_workers=1, name='sqlite')
+
+    def close(self, *, wait=False):
+        """Cancel queued work. Wait for cleanup only after the Tk event loop exits."""
+        self._sqlite.close()
+        self._postgres.close()
+        if wait:
+            for thread in (*self._postgres.threads, *self._sqlite.threads):
+                thread.join()
+            if self._next_connection is not None:
+                self._next_connection[0].close()
+                self._next_connection = None
+
+    def workers_stopped(self):
+        return not any(thread.is_alive() for thread in (*self._postgres.threads, *self._sqlite.threads))
+
+    def next_browser(self):
+        """Transfer the verified pool after this browser's workers have stopped."""
+        reader, model, name = self._next_connection
+        browser = Navigation(reader, model=model, application_database=self.application_database)
+        browser.profile_name = name
+        browser.label = f'{model} / {name}'
+        self._next_connection = None
+        return browser
+
+    @worker_steps(finish_started=True)
+    def connect_profile(self, model, name, text, previous, password=None):
+        if not name.strip():
+            raise ValueError('Enter a connection name.')
+        conninfo = profile_conninfo(text)
+        if not self._switch_lock.acquire(blocking=False):
+            raise ValueError('A connection is already opening.')
+        try:
+            if self._next_connection is not None:
+                raise ValueError('A connection is already opening.')
+            reader = PostgreSQLDataAccess(conninfo, password=password)
+            try:
+                yield self._postgres.submit(lambda _: reader.check_connection())
+                yield self._sqlite.submit(lambda s: s.catalog_store.save_connection(
+                    model, name, conninfo, previous, remember=True))
+            except BaseException:
+                reader.close()
+                raise
+            self._next_connection = reader, model, name
+        finally:
+            self._switch_lock.release()
+
+    def startup_connection(self):
+        return self._sqlite.submit(lambda session: session.catalog_store.startup_connection())
 
     def reset_metadata(self):
         self._metadata.reset()
 
     def base_table(self, statement):
         """Use the generated destination or infer the base table from editor SQL."""
-        return base_table_for_query(statement, self._database_backend.dialect)
+        return base_table_for_query(statement)
 
     def initial_child_table(self, query=None):
         if query is None:
-            return self._database_backend.dialect.default_schema, ''
+            return '', ''
         table = self.base_table(query)
-        return self._database_backend.dialect.split_reference(table)
-
-    def table_key(self, schema, table):
-        """Pure identity comparison for diagram nodes, including SQLite casing."""
-        dialect = self._database_backend.dialect
-        return _table_key(dialect, schema, table)
+        return parse_table(table)
 
     def validate_row_key(self, key, row):
-        return self._database_backend.dialect.validate_row_key(key, tuple(row), tuple(row.values()))
+        return primary_key_values(key, tuple(row), tuple(row.values()))
 
     def query(self, sql, limit, parameters=()) -> Future:
-        # Preserve the minimal call signature for backend implementations.
-        args = (sql, limit, parameters) if parameters else (sql, limit)
-        return self._pool.submit('query', *args)
+        return self._postgres.submit('query', sql, limit, parameters)
+
+    def send_editor_query(self, query: Query, limit) -> Future:
+        """Once a Send starts, remember its successful SQL even if the view changes."""
+        _, completion = self.start_editor_query(query, limit)
+        return completion
+
+    def start_editor_query(self, query: Query, limit):
+        """Return the row future and the completion future for the same Send."""
+        number = next(self._send_numbers)
+        rows = self.query(query.statement, limit, query.parameters)
+        return rows, self._finish_send(rows, number, query.text)
+
+    @worker_steps(finish_started=True)
+    def _finish_send(self, read, number, text):
+        rows = yield read
+        if self.model is not None:
+            try:
+                yield self._sqlite.submit('remember_send', number, text)
+            except Exception as exc:
+                return rows, exc
+        return rows, None
 
     def _read_metadata(self, operation, *args):
         # A request queued before reset may finish, but cannot refill the new cache.
-        return self._pool.submit(operation, *args, self._metadata.generation)
-
-    def table(self, ref) -> Future:
-        return self._read_metadata(self._metadata.table, ref)
+        return self._postgres.submit(operation, *args, self._metadata.generation)
 
     def list_tables(self) -> Future:
         """Return cached catalog summaries, discovered lazily on a worker."""
         return self._read_metadata(self._metadata.list_tables)
 
-    def table_query(self, ref: TableRef, limit: int) -> Future:
-        return self._pool.submit('table_query', ref, limit)
+    def table_completions(self) -> Future:
+        return self._read_metadata('table_completions')
 
-    def details(self, ref) -> Future:
-        return self._read_metadata(self._metadata.details, ref)
+    @worker_steps
+    def _prepare_query(self, operation, ref, *args):
+        options = ((), ())
+        if self.model is not None:
+            options = yield self._sqlite.submit('query_options', ref)
+        return (yield self._postgres.submit(operation, *args, options))
+
+    def table_query(self, ref: TableRef, limit: int) -> Future:
+        return self._prepare_query('table_query', ref, ref, limit)
+
+    @worker_steps
+    def _relationship_metadata(self, table, *, diagram):
+        generation = self._metadata.generation
+        declared = self._postgres.submit('table_details', table, generation)
+        if self.model is not None:
+            declarations = self._sqlite.submit(self._metadata.declarations, generation)
+            try:
+                details = yield declared
+                keys = yield declarations
+            finally:
+                declarations.cancel()
+            details = merge_relationships(details, keys)
+        else:
+            details = yield declared
+        if diagram:
+            return (yield self._postgres.submit('diagram_for_details', details, generation))
+        return navigation_links(details)
 
     def navigation_links(self, table) -> Future:
-        """Return a future containing parent/child NavigationLink choices."""
-        return self._read_metadata('navigation_links', table)
+        return self._relationship_metadata(table, diagram=False)
 
     def relationship_diagram(self, table) -> Future:
-        """Return master identity, direct links, and key/relationship columns."""
-        return self._read_metadata('relationship_diagram', table)
+        return self._relationship_metadata(table, diagram=True)
 
     def primary_key(self, table, schema=None) -> Future:
         return self._read_metadata('primary_key', table, schema)
 
     def navigation_query(self, link, row, limit) -> Future:
-        return self._pool.submit('navigation_query', link, row, limit)
+        return self._prepare_query('navigation_query', link.ref, link, row, limit)
 
     def row_navigation_query(self, link, row, limit) -> Future:
-        return self._pool.submit('row_navigation_query', link, row, limit)
+        return self._prepare_query('row_navigation_query', link.ref, link, row, limit)
 
     def execute_related_query(self, query, limit) -> Future:
-        return self._pool.submit('execute_related_query', query, limit)
+        return self.query(query.statement, limit, query.parameters)
+
+    def model_settings(self) -> Future:
+        return self._sqlite.submit('model_settings')
+
+    def model_overview(self) -> Future:
+        return self._sqlite.submit(lambda session: session.store.model_overview(session.model))
+
+    def open_model(self) -> Future:
+        return self._sqlite.submit('startup_sql' if self.profile_name is not None else 'open_model')
+
+    def connection_catalog(self) -> Future:
+        return self._sqlite.submit(lambda session: session.catalog_store.connection_catalog())
+
+    def create_model(self, name) -> Future:
+        return self._sqlite.submit(lambda session: session.catalog_store.create_model(name))
+
+    def remove_model(self, name) -> Future:
+        return self._sqlite.submit('remove_model', name)
+
+    def save_connection(self, model, name, conninfo, previous) -> Future:
+        return self._sqlite.submit(lambda session: session.catalog_store.save_connection(model, name, conninfo, previous))
+
+    def remove_connection(self, model, previous) -> Future:
+        return self._sqlite.submit(lambda session: session.catalog_store.remove_connection(model, previous))
+
+    def test_connection(self, conninfo, password=None) -> Future:
+        return self._postgres.submit(lambda session: test_profile_connection(conninfo, password))
 
     def startup_sql(self) -> Future:
-        return self._pool.submit('startup_sql')
+        return self._sqlite.submit('startup_sql')
 
-    def save_startup_sql(self, text) -> Future:
-        return self._pool.submit('save_startup_sql', text)
+    def _settings_table(self, table):
+        if isinstance(table, TableRef):
+            return table
+        ref = self._metadata.cached_ref(table)
+        if ref is None:
+            ref = yield self._read_metadata('resolve_ref', table)
+        return ref
 
+    @worker_steps
     def navigation_defaults(self, table) -> Future:
-        return self._pool.submit('navigation_defaults', table)
+        ref = yield from self._settings_table(table)
+        return (yield self._sqlite.submit('defaults_for', ref))
 
+    @worker_steps
     def save_navigation_default(self, table, direction, link=None) -> Future:
-        return self._pool.submit('save_navigation_default', table, direction, link)
+        ref = yield from self._settings_table(table)
+        return (yield self._sqlite.submit('save_default_for', ref, direction, link))
 
+    @worker_steps
     def table_preferences(self, link) -> Future:
-        return self._pool.submit('table_preferences', link)
+        ref = link if isinstance(link, TableRef) else link.ref
+        columns = self._read_metadata('_columns', ref)
+        settings = self._sqlite.submit('editable_preferences', ref)
+        try:
+            return (yield columns), (yield settings)
+        finally:
+            settings.cancel()
 
+    @worker_steps
     def save_preference(self, link, name, choices) -> Future:
-        return self._pool.submit('save_preference', link, name, choices)
+        ref = link if isinstance(link, TableRef) else link.ref
+        if choices is None:
+            choices = ()
+        else:
+            choices = yield self._postgres.submit('validate_preference', ref, name, choices)
+        return (yield self._sqlite.submit('write_preference', ref, name, choices))
 
     def custom_relationships(self) -> Future:
-        return self._pool.submit('custom_relationships')
-
-    def relationship_columns(self, schema, table) -> Future:
-        return self._pool.submit('relationship_columns', schema, table)
+        return self._sqlite.submit('custom_relationships')
 
     def relationship_endpoints(self, child, parent) -> Future:
         """Load fresh column choices for both sides of a relationship on one worker."""
-        return self._pool.submit('relationship_endpoints', child, parent)
+        return self._postgres.submit('relationship_endpoints', child, parent)
 
+    @worker_steps
     def save_custom_relationship(self, identifier, key: Relationship) -> Future:
-        return self._pool.submit('save_custom_relationship', identifier, key)
+        key = yield self._postgres.submit('validated_relationship', key)
+        return (yield self._sqlite.submit('write_relationship', identifier, key))
 
     def delete_custom_relationship(self, identifier) -> Future:
-        return self._pool.submit('delete_custom_relationship', identifier)
+        return self._sqlite.submit('delete_custom_relationship', identifier)
 
 
-def create_backend(connection_string, *, backend=None) -> DatabaseBackend:
-    """Select a read-only database backend without opening a connection."""
-    from .db_sqlite import SQLiteBackend
-    from .db_postgres import PostgreSQLBackend
-
-    name = select_backend(connection_string, backend)
-    backend_type = {"sqlite": SQLiteBackend, "postgresql": PostgreSQLBackend}[name]
-    return backend_type(connection_string)
-
-
-def open_navigation(connection, *, backend=None, model=None, application_database=DEFAULT_DATABASE):
+def open_navigation(connection, *, model=None, application_database=DEFAULT_DATABASE):
     """Validate configuration before starting any workers or opening the window."""
-    return Navigation(create_backend(connection, backend=backend), model=model,
+    try:
+        from psycopg import ProgrammingError
+        from psycopg.conninfo import make_conninfo
+    except ImportError:
+        raise ValueError("PostgreSQL requires psycopg; run ./setup-env.sh") from None
+    try:
+        connection = make_conninfo(connection)
+    except ProgrammingError:
+        raise ValueError('Invalid PostgreSQL connection string. Use a PostgreSQL URL or libpq key=value options.') from None
+    return Navigation(PostgreSQLDataAccess(connection), model=model,
                       application_database=application_database)
 
 
-def merge_relationships(details, keys, *, dialect: DatabaseDialect):
-    """Merge local declarations without duplicating database constraints."""
-    identity = dialect.identifier_key
-
-    def ref_key(ref):
-        return identity(ref.schema), identity(ref.name)
-
-    def signature(key):
-        return (ref_key(key.child_table), ref_key(key.parent_table),
-                tuple(map(identity, key.child_key)), tuple(map(identity, key.parent_key)))
-
-    parent_relationships, child_relationships = list(details.parent_relationships), list(details.child_relationships)
-    seen = {signature(key) for key in (*parent_relationships, *child_relationships)}
-    selected = ref_key(details.table.ref)
-    for key in keys:
-        sig = signature(key)
-        if sig in seen:
-            continue
-        if ref_key(key.child_table) == selected:
-            parent_relationships.append(key)
-        if ref_key(key.parent_table) == selected:
-            child_relationships.append(key)
-        seen.add(sig)
-    return TableDetails(details.table, tuple(parent_relationships), tuple(child_relationships))
-
-
-def validate_configuration(database_backend: DatabaseBackend, model, path):
+def validate_configuration(model, path):
     if model is None:
         return
     if not isinstance(model, str) or not model.strip() or '\0' in model:
         raise ValueError('Model must be a nonempty name without NUL.')
-    path = validate_application_database(path)
-    database_backend.validate_application_database(path)
+    validate_application_database(path)
 
 
-class NavigationSession:
-    """One worker's database backend and lazily opened application storage connection."""
+class _SettingsSession:
+    """Model-scoped SQLite operations on the thread that owns the store."""
 
-    def __init__(self, database_backend: DatabaseBackend, model, path, *, metadata=None):
-        validate_configuration(database_backend, model, path)
-        self.database_backend = database_backend
-        self.dialect = database_backend.dialect
+    def __init__(self, model, path):
         self.model = model
         self.path = path
         self._store = None
-        self.metadata = metadata if metadata is not None else MetadataCache()
-
-    def resolve(self, name: str) -> TableRef:
-        return self.database_backend.resolve(name)
-
-    def list_tables(self) -> tuple[TableSummary, ...]:
-        return self.database_backend.list_tables()
-
-    def table(self, ref: TableRef) -> Table:
-        return self.database_backend.table(ref)
-
-    def details(self, ref: TableRef) -> TableDetails:
-        details = self.database_backend.details(ref)
-        if self.model is None:
-            return details
-        declarations = (replace(record.relationship, relationship_id=record.id)
-                        for record in self.store.relationships(self.model, dialect=self.dialect))
-        return merge_relationships(details, declarations, dialect=self.dialect)
-
-    def navigation_links(self, table, generation):
-        ref = self.metadata.resolve_table(self, table, generation)
-        details = self.metadata.details(self, ref, generation)
-        return navigation_links(details, show_schema=self.dialect.supports_schemas)
-
-    def primary_key(self, table, schema, generation):
-        ref = TableRef(schema, table) if schema else self.metadata.resolve_table(self, table, generation)
-        return self.metadata.table(self, ref, generation).primary_key
-
-    def relationship_diagram(self, table, generation):
-        """Build the one-hop diagram, reading only table metadata for its endpoints."""
-        ref = self.metadata.resolve_table(self, table, generation)
-        details = self.metadata.details(self, ref, generation)
-        links = navigation_links(details, show_schema=self.dialect.supports_schemas)
-        master = _table_key(self.dialect, ref.schema, ref.name)
-        endpoints = {master: ref}
-        participants = {master: []}
-        for link in links:
-            key = _table_key(self.dialect, link.schema, link.table)
-            endpoints.setdefault(key, link.ref)
-            participants.setdefault(key, []).extend(link.columns)
-            participants[master].extend(link.selected_columns)
-
-        columns = {}
-        for key, endpoint in endpoints.items():
-            snapshot = details.table if key == master else self.metadata.table(self, endpoint, generation)
-            seen, selected = set(), []
-            for names, is_primary in ((snapshot.primary_key, True), (participants[key], False)):
-                for name in names:
-                    identity = self.dialect.identifier_key(name)
-                    if identity not in seen:
-                        selected.append((name, is_primary))
-                        seen.add(identity)
-            columns[key] = tuple(selected)
-        return (ref.schema, ref.name), links, columns
-
-    def query(self, sql, limit, parameters=()):
-        args = (sql, limit, parameters) if parameters else (sql, limit)
-        return self.database_backend.query(*args)
-
-    def execute_related_query(self, query, limit):
-        return self.query(query.statement, limit, query.parameters)
+        self._last_successful_send = 0
 
     @property
     def store(self):
         if self.model is None:
             raise ValueError('Storage operations require a model.')
+        return self.catalog_store
+
+    @property
+    def catalog_store(self):
         if self._store is None:
             self._store = ApplicationStore(self.path)
         return self._store
 
     def close(self):
-        try:
-            self.database_backend.close()
-        finally:
-            if self._store is not None:
-                self._store.close()
+        if self._store is not None:
+            self._store.close()
 
-    def _destination(self, link, generation):
-        table = self.dialect.table_reference(link.table, link.schema)
-        return self.metadata.resolve_table(self.database_backend, table, generation)
+    def model_settings(self):
+        return self.store.model_settings(self.model)
 
-    def _columns(self, ref, generation):
-        table = self.metadata.table(self.database_backend, ref, generation)
-        return tuple(column.name for column in table.columns)
+    def remove_model(self, name):
+        if name == self.model:
+            raise ValueError('The model open in this browser cannot be deleted.')
+        self.catalog_store.remove_model(name)
+
+    def open_model(self):
+        self.store.remember_open_model(self.model)
+        return self.startup_sql()
 
     def startup_sql(self):
         """Read local preferences only; never open the browsed database."""
-        return self.store.get_model(self.model, 'start_sql') or ''
+        return self.store.startup_sql(self.model)
 
     def custom_relationships(self):
-        return self.store.relationships(
-            self.model, dialect=self.dialect)
+        return self.store.relationships(self.model)
 
-    def relationship_columns(self, schema, table):
-        """Fresh, read-only endpoint discovery, independent of cached navigation metadata."""
-        if not isinstance(table, str) or not table or '\0' in table:
-            raise ValueError('Enter a table name without NUL.')
-        name = self.dialect.table_reference(table, schema)
-        ref = self.database_backend.resolve(name)
-        self.dialect.validate_schema(ref.schema)
-        self.dialect.validate_identifier(ref.name)
-        table = self.table(ref)
-        return ref.schema, ref.name, tuple(column.name for column in table.columns)
+    def relationship_keys(self):
+        return tuple(replace(record.relationship, relationship_id=record.id)
+                     for record in self.custom_relationships())
 
-    def relationship_endpoints(self, child, parent):
-        return self.relationship_columns(*child), self.relationship_columns(*parent)
-
-    def save_custom_relationship(self, identifier, key: Relationship):
-        validate_relationship(key, dialect=self.dialect)
-        endpoints = []
-        for schema, table, columns in ((key.child_table.schema, key.child_table.name, key.child_key),
-                                       (key.parent_table.schema, key.parent_table.name, key.parent_key)):
-            schema, table, available = self.relationship_columns(schema, table)
-            normalized = {self.dialect.identifier_key(name): name for name in available}
-            chosen = []
-            for column in columns:
-                name = normalized.get(self.dialect.identifier_key(column))
-                if name is None:
-                    raise ValueError(f'Column {column!r} no longer exists in {schema}.{table}. Reload columns.')
-                chosen.append(name)
-            endpoints.append((schema, table, tuple(chosen)))
-        child, parent = endpoints
-        key = replace(key, child_table=TableRef(*child[:2]), parent_table=TableRef(*parent[:2]),
-                      child_key=child[2], parent_key=parent[2])
-        return self.store.save_relationship(self.model, StoredRelationship(identifier, key), dialect=self.dialect)
+    def write_relationship(self, identifier, key):
+        return self.store.save_relationship(self.model, StoredRelationship(identifier, key))
 
     def delete_custom_relationship(self, identifier):
         self.store.delete_relationship(self.model, identifier)
 
     def save_startup_sql(self, text):
-        if text.strip():
-            self.store.set_model(self.model, 'start_sql', text)
-        else:
-            self.store.delete_model(self.model, 'start_sql')
+        self.store.set_startup_sql(self.model, text)
 
-    def table_preferences(self, link):
-        # Keep stale or invalid choices editable without validating against metadata.
-        generation = self.metadata.generation
-        ref = self._destination(link, generation)
+    def remember_send(self, number, sql):
+        if number > self._last_successful_send:
+            self._last_successful_send = number
+            self.save_startup_sql(sql)
+
+    def editable_preferences(self, ref):
         saved = {}
         try:
             selected = self.store.selected_columns(self.model, ref)
@@ -561,31 +420,145 @@ class NavigationSession:
         except ValueError as exc:
             saved['order_by'] = ()
             saved['order_by_error'] = str(exc)
-        return self._columns(ref, generation), saved
+        return saved
 
-    def navigation_defaults(self, table):
-        ref = self.database_backend.resolve(table)
+    def defaults_for(self, ref):
         key = (self.model, ref.schema, ref.name)
-        saved = self.store.get_all(*key)
+        direction = self.store.default_direction(self.model, ref)
+        saved = {} if direction is None else {'default_direction': direction}
         records = self.store.default_relationships(self.model, ref)
         for record in records:
             saved[f'default_{record.direction}_link'] = record
         return key, saved
 
-    def save_navigation_default(self, table, direction, link=None):
+    def save_default_for(self, ref, direction, link):
         if direction not in ('child', 'parent'):
             raise ValueError('Unknown navigation direction.')
-        ref = self.database_backend.resolve(table)
-        key = (self.model, ref.schema, ref.name)
         if link is None:
-            self.store.set(*key, 'default_direction', direction)
+            self.store.set_default_direction(self.model, ref, direction)
         else:
             owner = link.relationship.child_table if direction == 'parent' else link.relationship.parent_table
-            identity = self.dialect.identifier_key
-            if (direction != link.direction or identity(owner.schema) != identity(ref.schema)
-                    or identity(owner.name) != identity(ref.name)):
+            if direction != link.direction or owner != ref:
                 raise ValueError('Selected relationship does not match this table and direction.')
-            self.store.save_navigation_default(self.model, ref, link.selection, dialect=self.dialect)
+            self.store.save_navigation_default(self.model, ref, link.selection)
+
+    def write_preference(self, ref, property_name, choices):
+        if property_name == 'columns':
+            self.store.set_selected_columns(self.model, ref, choices)
+        elif property_name == 'order_by':
+            self.store.set_sort_order(self.model, ref, choices)
+        else:
+            raise ValueError('Unsupported table preference.')
+
+    def query_options(self, ref):
+        return self.store.selected_columns(self.model, ref), self.store.sort_order(self.model, ref)
+
+
+class _PostgresSession:
+    """PostgreSQL operations. The worker receives any required model settings as values."""
+
+    def __init__(self, data_access, metadata):
+        self.data_access = data_access
+        self.metadata = metadata
+
+    def resolve(self, name: str) -> TableRef:
+        return self.data_access.resolve(name)
+
+    def list_tables(self) -> tuple[TableSummary, ...]:
+        return self.data_access.list_tables()
+
+    def table_completions(self, generation):
+        """Pair catalog names with their qualified PostgreSQL identifiers."""
+        names = []
+        for table in self.metadata.list_tables(self, generation):
+            try:
+                sql = qualified_table(table.ref.name, table.ref.schema)
+            except ValueError:
+                continue  # The catalog can include names requiring SQL quotes.
+            names.append((table.ref.schema, table.ref.name, sql))
+        return tuple(names)
+
+    def table(self, ref: TableRef) -> Table:
+        return self.data_access.table(ref)
+
+    def details(self, ref):
+        return self.data_access.details(ref)
+
+    def resolve_ref(self, table, generation):
+        return self.metadata.resolve_table(self, table, generation)
+
+    def table_details(self, table, generation):
+        ref = table if isinstance(table, TableRef) else self.resolve_ref(table, generation)
+        return self.metadata.details(self, ref, generation)
+
+    def navigation_links(self, table, generation):
+        return navigation_links(self.table_details(table, generation))
+
+    def primary_key(self, table, schema, generation):
+        ref = TableRef(schema, table) if schema else self.metadata.resolve_table(self, table, generation)
+        return self.metadata.table(self, ref, generation).primary_key
+
+    def relationship_diagram(self, table, generation):
+        """Build the one-hop diagram, reading only table metadata for its endpoints."""
+        return self.diagram_for_details(self.table_details(table, generation), generation)
+
+    def diagram_for_details(self, details, generation):
+        ref = details.table.ref
+        links = navigation_links(details)
+        master = (ref.schema, ref.name)
+        endpoints = {master: ref}
+        participants = {master: []}
+        for link in links:
+            key = (link.schema, link.table)
+            endpoints.setdefault(key, link.ref)
+            participants.setdefault(key, []).extend(link.columns)
+            participants[master].extend(link.selected_columns)
+
+        columns = {}
+        for key, endpoint in endpoints.items():
+            snapshot = details.table if key == master else self.metadata.table(self, endpoint, generation)
+            seen, selected = set(), []
+            for names, is_primary in ((snapshot.primary_key, True), (participants[key], False)):
+                for name in names:
+                    if name not in seen:
+                        selected.append((name, is_primary))
+                        seen.add(name)
+            columns[key] = tuple(selected)
+        return (ref.schema, ref.name), links, columns
+
+    def query(self, sql, limit, parameters=()):
+        return self.data_access.query(sql, limit, parameters)
+
+    def _columns(self, ref, generation):
+        table = self.metadata.table(self.data_access, ref, generation)
+        return tuple(column.name for column in table.columns)
+
+    def relationship_columns(self, schema, table):
+        """Fresh, read-only endpoint discovery, independent of cached navigation metadata."""
+        if not isinstance(table, str) or not table or '\0' in table:
+            raise ValueError('Enter a table name without NUL.')
+        name = qualified_table(table, schema or None)
+        ref = self.data_access.resolve(name)
+        postgres_identifier(ref.schema)
+        postgres_identifier(ref.name)
+        table = self.table(ref)
+        return ref.schema, ref.name, tuple(column.name for column in table.columns)
+
+    def relationship_endpoints(self, child, parent):
+        return self.relationship_columns(*child), self.relationship_columns(*parent)
+
+    def validated_relationship(self, key):
+        validate_relationship(key)
+        endpoints = []
+        for schema, table, columns in ((key.child_table.schema, key.child_table.name, key.child_key),
+                                       (key.parent_table.schema, key.parent_table.name, key.parent_key)):
+            schema, table, available = self.relationship_columns(schema, table)
+            for column in columns:
+                if column not in available:
+                    raise ValueError(f'Column {column!r} no longer exists in {schema}.{table}. Reload columns.')
+            endpoints.append(TableRef(schema, table))
+        child, parent = endpoints
+        return replace(key, child_table=child, parent_table=parent)
 
     def _validate(self, columns, selected, order):
         for names in (selected, tuple(name for name, _ in order)):
@@ -594,15 +567,14 @@ class NavigationSession:
             for name in names:
                 if name not in columns:
                     raise ValueError(f'Column {name!r} no longer exists. Use “Choose columns…” or “Set sort order…”.')
-                self.dialect.validate_identifier(name)
+                postgres_identifier(name)
         if any(direction not in ('ASC', 'DESC') for _, direction in order):
             raise ValueError('Sort direction must be ASC or DESC.')
 
-    def save_preference(self, link, property_name, choices):
+    def validate_preference(self, ref, property_name, choices):
         if property_name not in ('columns', 'order_by'):
             raise ValueError('Unsupported table preference.')
         generation = self.metadata.generation
-        ref = self._destination(link, generation)
         if choices is None:
             choices = ()
         else:
@@ -613,38 +585,84 @@ class NavigationSession:
                 raise ValueError('Choose at least one column.')
             selected, order = (choices, ()) if property_name == 'columns' else ((), choices)
             self._validate(self._columns(ref, generation), selected, order)
-        if property_name == 'columns':
-            self.store.set_selected_columns(self.model, ref, choices)
-        else:
-            self.store.set_sort_order(self.model, ref, choices)
+        return choices
 
-    def _options(self, link):
-        generation = self.metadata.generation
-        return self._table_options(self._destination(link, generation), generation)
-
-    def _table_options(self, ref, generation):
-        columns = self.store.selected_columns(self.model, ref)
-        order = self.store.sort_order(self.model, ref)
+    def _table_options(self, ref, options):
+        columns, order = options
         if columns or order:
-            self._validate(self._columns(ref, generation), columns, order)
-        return columns, order
+            self._validate(self._columns(ref, self.metadata.generation), columns, order)
+        return options
 
-    def table_query(self, ref, limit):
-        self.dialect.validate_schema(ref.schema)
-        self.dialect.validate_identifier(ref.name)
-        table = self.metadata.table(self.database_backend, ref, self.metadata.generation)
-        selected, order = self._table_options(table.ref, self.metadata.generation) if self.model else ((), ())
-        return QueryGenerator(self.dialect).query_for_table(
-            table, columns=selected, order=order, limit=limit)
+    def table_query(self, ref, limit, options):
+        postgres_identifier(ref.schema)
+        postgres_identifier(ref.name)
+        table = self.metadata.table(self.data_access, ref, self.metadata.generation)
+        selected, order = self._table_options(ref, options)
+        return QueryGenerator().query_for_table(table, columns=selected, order=order, limit=limit)
 
-    def navigation_query(self, link, row, limit):
-        selected, order = self._options(link) if self.model else ((), ())
+    def navigation_query(self, link, row, limit, options):
+        selected, order = self._table_options(link.ref, options)
         source = link.relationship.child_table if link.direction == 'parent' else link.relationship.parent_table
-        return QueryGenerator(self.dialect).query_for_relationship(
+        return QueryGenerator().query_for_relationship(
             source, row, link, columns=selected, order=order, limit=limit)
 
-    def row_navigation_query(self, link, row, limit):
-        selected, order = self._options(link) if self.model else ((), ())
-        table = self.metadata.table(self.database_backend, link.ref, self.metadata.generation)
-        return QueryGenerator(self.dialect).query_for_primary_key(
+    def row_navigation_query(self, link, row, limit, options):
+        selected, order = self._table_options(link.ref, options)
+        table = self.metadata.table(self.data_access, link.ref, self.metadata.generation)
+        return QueryGenerator().query_for_primary_key(
             table, row, table.primary_key, columns=selected, order=order, limit=limit)
+
+
+class NavigationSession(_PostgresSession, _SettingsSession):
+    """Synchronous navigation for callers that own both resources on their calling thread."""
+
+    def __init__(self, data_access: PostgreSQLDataAccess, model, path, *, metadata=None):
+        validate_configuration(model, path)
+        _PostgresSession.__init__(self, data_access, metadata if metadata is not None else MetadataCache())
+        _SettingsSession.__init__(self, model, path)
+
+    def details(self, ref: TableRef) -> TableDetails:
+        details = self.data_access.details(ref)
+        if self.model is None:
+            return details
+        return merge_relationships(details, self.relationship_keys())
+
+    def _destination(self, link, generation):
+        if isinstance(link, TableRef):
+            return link
+        table = qualified_table(link.table, link.schema)
+        return self.metadata.resolve_table(self.data_access, table, generation)
+
+    def save_custom_relationship(self, identifier, key: Relationship):
+        return self.write_relationship(identifier, self.validated_relationship(key))
+
+    def table_preferences(self, link):
+        # Keep stale or invalid choices editable without validating against metadata.
+        generation = self.metadata.generation
+        ref = self._destination(link, generation)
+        return self._columns(ref, generation), self.editable_preferences(ref)
+
+    def navigation_defaults(self, table):
+        return self.defaults_for(self.data_access.resolve(table))
+
+    def save_navigation_default(self, table, direction, link=None):
+        self.save_default_for(self.data_access.resolve(table), direction, link)
+
+    def save_preference(self, link, property_name, choices):
+        ref = self._destination(link, self.metadata.generation)
+        self.write_preference(ref, property_name, self.validate_preference(ref, property_name, choices))
+
+    def table_query(self, ref, limit):
+        options = self.query_options(ref) if self.model else ((), ())
+        return super().table_query(ref, limit, options)
+
+    def _link_options(self, link):
+        if self.model is None:
+            return (), ()
+        return self.query_options(self._destination(link, self.metadata.generation))
+
+    def navigation_query(self, link, row, limit):
+        return super().navigation_query(link, row, limit, self._link_options(link))
+
+    def row_navigation_query(self, link, row, limit):
+        return super().row_navigation_query(link, row, limit, self._link_options(link))

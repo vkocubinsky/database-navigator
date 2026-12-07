@@ -16,21 +16,26 @@
 
 """Tkinter query results and navigation through directly related tables."""
 
+import argparse
 import tkinter as tk
 import time
-from tkinter import ttk
+from tkinter import font, ttk
 
 from . import __version__
-from .connection import connection_parser
-from .ui_table import DataTable
+from .ui_table import DataTable, show_relationship_rows
 from .ui_state import BrowsingState
 from .controller import NavigationController
-from .navigation import DEFAULT_DATABASE, open_navigation, validate_limit
+from .navigation import DEFAULT_DATABASE, Navigation, validate_application_database
+from .query import validate_limit
+from .ui_connect_dialog import ConnectDialog
+from .ui_model_dialog import ModelDialog
 from .ui_columns_dialog import ColumnsDialog
 from .ui_order_dialog import OrderDialog
 from .ui_relationship_dialog import RelationshipDialog
 from .ui_diagram_dialog import DiagramDialog
 from .ui_table_dialog import TableDialog
+from .ui_sql_completion import TableCompletion
+from .ui_sql_syntax import SqlEditor
 
 
 __all__ = ["Navigator", "main"]
@@ -42,16 +47,8 @@ DEFAULT_LIMIT = 50
 class RelatedContent(ttk.Frame):
     """Content for the single selected relationship."""
 
-    @property
-    def columns(self):
-        return self.grid.columns if self.grid is not None else ()
-
-    @property
-    def rows(self):
-        return self.grid.rows if self.grid is not None else []
-
-    def __init__(self, parent, link, selected_table, open_button):
-        super().__init__(parent, padding=8, relief="groove", borderwidth=1)
+    def __init__(self, parent, link):
+        super().__init__(parent)
         self.link = link
         self.loading = False
         self.primary_key = None
@@ -59,16 +56,7 @@ class RelatedContent(ttk.Frame):
         self.grid = None
         self.row_selection = None
         self.row_selection_revision = 0
-        header = ttk.Frame(self)
-        header.pack(fill="x")
-        self.open_button = open_button
-        ttk.Label(header, text=f"Table: {link.display_table}").pack(side="left")
-        self.body = ttk.Frame(self)
-        self.body.pack(fill="both", expand=True, pady=(6, 0))
-        ttk.Label(self.body, text=link.notation(selected_table), wraplength=440).pack(anchor="w")
-        self.open_row_hint = ttk.Label(self.body, text='Open row: reading primary key…', wraplength=440)
-        self.open_row_hint.pack(side='bottom', anchor='w')
-        self.content = ttk.Frame(self.body)
+        self.content = ttk.Frame(self)
         self.content.pack(fill="both", expand=True)
 
     def clear(self, message=None):
@@ -106,21 +94,21 @@ def _wrap_control_groups(container, first, second, *, align):
 
 class Navigator(ttk.Frame):
     @property
-    def columns(self):
-        return self.results.columns if self.results is not None else ()
-
-    @property
     def rows(self):
-        return self.results.rows if self.results is not None else []
+        return self.results.rows
 
-    def __init__(self, root, navigation):
+    def __init__(self, root, navigation, *, connected=None):
         super().__init__(root, padding=12)
         self.navigation = navigation
         self.state = BrowsingState()
         self.controller = NavigationController(navigation, self.state,
                                                before_metadata_reset=self.capture_visit,
                                                metadata_reset=self.show_reset_metadata)
+        self.connected = connected
+        self.profile_name = navigation.profile_name
         self.model = navigation.model
+        self.connect_dialog = None
+        self.model_dialog = None
         self.property_dialog = None
         self.table_dialog = None
         self.relationship_dialog = None
@@ -128,11 +116,15 @@ class Navigator(ttk.Frame):
         self.diagram_dialog = None
         self._links_ready = False
         self._relationship_error = None
+        self._startup_save_error = None
         self.related_content = None
         self.related_index = None
         self._last_selection = None
         self._stage = "Ready. Press Send to execute the query."
+        self._status_text = self._stage
         self._stage_started = time.monotonic()
+        self._open_row_reason = 'Select a linked table first.'
+        self._open_row_feedback = None
         self.links = []
         self.pack(fill="both", expand=True)
         root.title(f"Database Navigator {__version__} — {navigation.label} (read-only)")
@@ -157,16 +149,14 @@ class Navigator(ttk.Frame):
         self.back_button.pack(side="left", padx=(12, 4))
         self.forward_button = ttk.Button(browsing_controls, text="Forward", state="disabled", command=lambda: self.move_history(1))
         self.forward_button.pack(side="left")
-        self.choose_table_button = ttk.Button(browsing_controls, text='Choose table…', command=self.choose_table)
-        self.choose_table_button.pack(side='left', padx=(8, 0))
         self.reset_metadata_button = ttk.Button(browsing_controls, text="Reset cache", command=self.reset_metadata)
         self.reset_metadata_button.pack(side="left", padx=8)
-        self.relationships_button = ttk.Button(
-            tool_controls, text='Manage relationships', command=self.manage_relationships,
-            state='normal' if self.model else 'disabled')
-        self.relationships_button.pack(side='left', padx=(0, 8))
-        self.diagram_button = ttk.Button(tool_controls, text='View diagram', state='disabled', command=self.show_diagram)
-        self.diagram_button.pack(side='left', padx=(0, 8))
+        self.connect_button = ttk.Button(tool_controls, text='Connect…', command=self.show_connect,
+                                         state='normal' if self.model else 'disabled')
+        self.connect_button.pack(side='left', padx=(0, 8))
+        self.model_button = ttk.Button(tool_controls, text='Model…', command=self.show_model,
+                                       state='normal' if self.model else 'disabled')
+        self.model_button.pack(side='left', padx=(0, 8))
         self.help_button = ttk.Button(tool_controls, text='Help', command=self.show_help)
         self.help_button.pack(side='left')
         self.limit = tk.StringVar(value=str(DEFAULT_LIMIT))
@@ -177,8 +167,10 @@ class Navigator(ttk.Frame):
         self.limit_box.bind("<FocusOut>", self.change_limit)
         ttk.Label(tool_controls, text="Row limit (each table)").pack(side="right")
         _wrap_control_groups(toolbar, browsing_controls, tool_controls, align='w')
-        self.status = tk.StringVar(value="Ready. Press Send to execute the query.")
-        ttk.Label(self, textvariable=self.status, wraplength=1100).pack(fill="x", pady=8)
+        self.status = tk.StringVar(value=self._stage)
+        message = ttk.Label(self, textvariable=self.status, anchor='w', justify='left', width=1)
+        message.pack(side='bottom', fill='x', pady=(6, 0))
+        message.bind('<Configure>', lambda event: message.configure(wraplength=max(1, event.width)))
 
         panes = self.main_panes = ttk.Panedwindow(self, orient="horizontal")
         panes.pack(fill="both", expand=True)
@@ -193,10 +185,10 @@ class Navigator(ttk.Frame):
         master.add(query_pane, weight=0)
         query_header = ttk.Frame(query_pane)
         query_header.pack(fill="x", pady=(0, 6))
-        ttk.Button(query_header, text="Send", command=self.send_from_button).pack(side="right", padx=(0, 16))
-        self.save_startup_button = ttk.Button(query_header, text='Set as startup',
-                                              state='disabled', command=self.save_startup_sql)
-        self.save_startup_button.pack(side='right', padx=(6, 8))
+        self.send_button = ttk.Button(query_header, text="Send", command=self.send_from_button)
+        self.send_button.pack(side="right", padx=(0, 16))
+        self.choose_table_button = ttk.Button(query_header, text='From table…', command=self.choose_table)
+        self.choose_table_button.pack(side='right', padx=(0, 6))
         ttk.Label(query_header, text="Free SQL", width=1,
                   font=("TkDefaultFont", 12, "bold")).pack(side="left", fill='x', expand=True)
         navigation_hint = ttk.Label(
@@ -208,7 +200,9 @@ class Navigator(ttk.Frame):
             wraplength=max(1, event.width)))
         editor_frame = ttk.Frame(query_pane)
         editor_frame.pack(fill="both", expand=True)
-        self.editor = tk.Text(editor_frame, height=8, width=1, wrap="none", undo=True, font="TkFixedFont")
+        self._editor_font = font.nametofont('TkFixedFont', root=root).copy()
+        self._editor_font.configure(size=self._editor_font.actual('size') + 2)
+        self.editor = SqlEditor(editor_frame, height=8, width=1, wrap="none", undo=True, font=self._editor_font)
         editor_y = ttk.Scrollbar(editor_frame, orient="vertical", command=self.editor.yview)
         editor_x = ttk.Scrollbar(editor_frame, orient="horizontal", command=self.editor.xview)
         self.editor.configure(yscrollcommand=editor_y.set, xscrollcommand=editor_x.set)
@@ -225,20 +219,37 @@ class Navigator(ttk.Frame):
         self.editor.bind("<Command-Return>", self.send)
         browse_shortcut = '<Option-Return>' if root.tk.call('tk', 'windowingsystem') == 'aqua' else '<Alt-Return>'
         self.editor.bind(browse_shortcut, lambda event: self.send(event, focus_results=True))
+        self.completion = TableCompletion(self, self.editor, self.controller.table_completions,
+                                          self.grid_shortcut_modified, self._set_stage)
         rows_pane = ttk.Frame(master)
         master.add(rows_pane, weight=1)
-        ttk.Label(rows_pane, text="Master rows", font=("TkDefaultFont", 12, "bold")).pack(anchor="w", pady=(8, 0))
+        rows_header = ttk.Frame(rows_pane)
+        rows_header.pack(fill="x", pady=(8, 0))
+        ttk.Label(rows_header, text="Master rows", font=("TkDefaultFont", 12, "bold")).pack(side="left")
+        self.diagram_button = ttk.Button(rows_header, text="View diagram", state="disabled", command=self.show_diagram)
+        self.diagram_button.pack(side="right", padx=(0, 16))
         self.results = DataTable(rows_pane, height=20)
         self.results.pack(fill="both", expand=True, pady=(8, 0))
         self.results.bind_event("<<TreeviewSelect>>", self.select_row)
         self.bind_grid_shortcuts(self.results)
-        details = self.details = ttk.Panedwindow(right, orient="vertical")
+        details = self.detail_panes = ttk.Panedwindow(right, orient="vertical")
         details.pack(fill="both", expand=True)
         navigation = ttk.Frame(details)
-        details.add(navigation, weight=1)
-        ttk.Label(navigation, text="Linked tables", font=("TkDefaultFont", 12, "bold")).pack(anchor="w")
+        details.add(navigation, weight=2)
+
+        def size_detail_panes():
+            height = details.winfo_height()
+            details.sashpos(0, max(2 * height // 5, navigation.winfo_reqheight()))
+            details.sashpos(1, 4 * height // 5)
+
+        # Wait for the toolbar to wrap before measuring one visible relationship row.
+        # Once a user grabs a divider, Tk's pane weights handle subsequent resizes.
+        details.bind('<Configure>', lambda event: details.after_idle(size_detail_panes))
+        details.bind('<ButtonPress-1>', lambda event: details.unbind('<Configure>'))
         direction_bar = ttk.Frame(navigation)
-        direction_bar.pack(fill="x", pady=(8, 0))
+        direction_bar.pack(fill="x")
+        ttk.Label(direction_bar, text="Linked tables", font=("TkDefaultFont", 12, "bold")).pack(
+            side="left", padx=(0, 16))
         action_bar = ttk.Frame(navigation)
         action_bar.pack(fill='x', pady=(8, 0))
         query_controls = ttk.Frame(action_bar)
@@ -249,6 +260,8 @@ class Navigator(ttk.Frame):
         self.open_row_button = ttk.Button(open_controls, text='Open row', state='disabled',
                                           command=self.open_row)
         self.open_row_button.pack(side='right', padx=(6, 0))
+        self.open_row_button.bind('<Enter>', lambda event: self.show_open_row_feedback('hover'))
+        self.open_row_button.bind('<Leave>', lambda event: self.show_open_row_feedback(None))
         self.columns_button = ttk.Button(query_controls, text='Choose columns…', state='disabled',
                                          command=lambda: self.edit_property('columns'))
         self.columns_button.pack(side='right', padx=(6, 0))
@@ -266,18 +279,17 @@ class Navigator(ttk.Frame):
             self.direction_buttons.append(button)
         self.related_direction.trace_add("write", self.change_direction)
         search_bar = ttk.Frame(navigation)
-        search_bar.pack(fill="x", pady=(8, 0))
+        search_bar.pack(fill="x", pady=(4, 0))
         ttk.Label(search_bar, text="Search tables").pack(side="left", padx=(0, 6))
         self.related_search = tk.StringVar()
         self.search_entry = ttk.Entry(search_bar, textvariable=self.related_search)
         self.search_entry.pack(side="left", fill="x", expand=True)
         self.related_search.trace_add("write", self.filter_related)
         list_frame = ttk.Frame(navigation)
-        list_frame.pack(fill="both", expand=True, pady=(8, 0))
+        list_frame.pack(fill="both", expand=True, pady=(4, 0))
         self.related_list = ttk.Treeview(list_frame, columns=("relationship",),
-                                         show="headings", selectmode="browse", height=6)
+                                         show="headings", selectmode="browse", height=1)
         self.related_list.heading("relationship", text="Relationship")
-        self.related_list.column("relationship", width=440)
         scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.related_list.yview)
         horizontal = ttk.Scrollbar(list_frame, orient='horizontal', command=self.related_list.xview)
         self.related_list.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
@@ -287,36 +299,29 @@ class Navigator(ttk.Frame):
         list_frame.rowconfigure(0, weight=1)
         list_frame.columnconfigure(0, weight=1)
         self.related_list.bind("<<TreeviewSelect>>", self.select_related)
-        self.related_list.bind('<ButtonRelease-1>', self.confirm_related_selection)
+        # Check before the Treeview class binding changes the selection. A new
+        # selection saves through <<TreeviewSelect>>; a repeated click confirms it here.
+        self.related_list.bind('<ButtonPress-1>', self.confirm_related_selection)
         self.related_list.bind('<Return>', self.confirm_related_selection)
         self.bind_grid_shortcuts(self.related_list)
-        self.sections = ttk.Frame(details)
-        details.add(self.sections, weight=3)
-        self.generated_pane = ttk.Frame(details)
-        details.add(self.generated_pane, weight=0)
-        sql_header = ttk.Frame(self.generated_pane)
-        sql_header.pack(fill="x", pady=(6, 4))
-        self.generated_title = tk.StringVar(value="Generated SQL")
-        self.generated_toggle = ttk.Button(sql_header, text="Hide", width=5, command=self.toggle_generated_sql)
-        self.generated_toggle.pack(side="right", padx=(6, 0))
-        self.copy_sql_button = ttk.Button(sql_header, text="Copy", state="disabled", command=self.copy_generated_sql)
-        self.copy_sql_button.pack(side="right")
-        ttk.Label(sql_header, textvariable=self.generated_title, width=1, anchor="w").pack(
-            side="left", fill="x", expand=True)
-        self.generated_body = ttk.Frame(self.generated_pane)
-        self.generated_body.pack(fill="both", expand=True)
-        self.generated_sql = tk.Text(self.generated_body, height=4, width=1, wrap="none",
-                                     state="disabled", font="TkFixedFont")
-        sql_y = ttk.Scrollbar(self.generated_body, orient="vertical", command=self.generated_sql.yview)
-        sql_x = ttk.Scrollbar(self.generated_body, orient="horizontal", command=self.generated_sql.xview)
+        detail_area = ttk.Frame(details, padding=8, relief="groove", borderwidth=1)
+        details.add(detail_area, weight=2)
+        self.detail_title = ttk.Label(detail_area, text="Detail rows", width=1, anchor="w")
+        self.detail_title.pack(fill="x")
+        self.sections = ttk.Frame(detail_area)
+        self.sections.pack(fill="both", expand=True, pady=(6, 0))
+        self.generated_pane = ttk.Frame(details, padding=(8, 0, 8, 8))
+        self.generated_sql = SqlEditor(self.generated_pane, height=6, width=1, wrap="none",
+                                       state="disabled", font=self._editor_font)
+        sql_y = ttk.Scrollbar(self.generated_pane, orient="vertical", command=self.generated_sql.yview)
+        sql_x = ttk.Scrollbar(self.generated_pane, orient="horizontal", command=self.generated_sql.xview)
         self.generated_sql.configure(yscrollcommand=sql_y.set, xscrollcommand=sql_x.set)
         self.generated_sql.grid(row=0, column=0, sticky="nsew")
         sql_y.grid(row=0, column=1, sticky="ns")
         sql_x.grid(row=1, column=0, sticky="ew")
-        self.generated_body.rowconfigure(0, weight=1)
-        self.generated_body.columnconfigure(0, weight=1)
-        self._generated_visible = True
-        self._generated_height = 130
+        self.generated_pane.rowconfigure(0, weight=1)
+        self.generated_pane.columnconfigure(0, weight=1)
+        details.add(self.generated_pane, weight=1)
         self._poll_id = self.after(40, self._poll)
         if self.model:
             self._set_stage(f'Loading startup SQL for {self.model}…')
@@ -327,7 +332,7 @@ class Navigator(ttk.Frame):
         if not self._links_ready:
             return
         if self.diagram_dialog is None or not self.diagram_dialog.winfo_exists():
-            self.diagram_dialog = DiagramDialog(self, self.select_diagram_link, self.controller.diagram_table_key)
+            self.diagram_dialog = DiagramDialog(self, self.select_diagram_link)
         self.diagram_dialog.lift()
         self.update_diagram()
 
@@ -404,6 +409,7 @@ class Navigator(ttk.Frame):
                  'Open table using the current relationship'),
             )),
             ('Free SQL', (
+                ('↑ / ↓, Tab or Enter', 'Choose and insert a suggested table name. Escape dismisses the list.'),
                 ('Ctrl+Enter / Command+Enter' if mac else 'Ctrl+Enter',
                  'Execute SQL and stay in the editor'),
                 ('Option+Enter' if mac else 'Alt+Enter',
@@ -432,6 +438,7 @@ class Navigator(ttk.Frame):
         if self.editor.edit_modified():
             self._editor_revision += 1
             self.editor.edit_modified(False)
+            self.editor.schedule_highlight()
 
     def editor_focus_out(self, event):
         self._editor_focus_revision += 1
@@ -457,6 +464,9 @@ class Navigator(ttk.Frame):
         modifiers = 0x4 | 0x8 | 0x40 | 0x80
         if self.tk.call('tk', 'windowingsystem') == 'aqua':
             modifiers |= 0x10 | 0x20
+            if event.keysym in ('Up', 'Down'):
+                # Native arrow events carry function (Mod4) and often keypad (Mod3) flags.
+                modifiers &= ~(0x40 | 0x20)
         return bool(event.state & modifiers)
 
     def move_grid_row(self, event):
@@ -503,8 +513,10 @@ class Navigator(ttk.Frame):
             return
         section = self.related_content
         if section is not None and section.grid is not None and event.widget is section.grid:
-            button = self.open_row_button if row else self.open_button
-            button.invoke()
+            if row:
+                self.open_row()
+            else:
+                self.open_button.invoke()
         return 'break'
 
     def startup_sql_ready(self, text):
@@ -512,32 +524,15 @@ class Navigator(ttk.Frame):
                 and self.controller.visit is None and not self.editor.get('1.0', 'end-1c')):
             self.editor.insert('1.0', text)
             self.editor.edit_reset()
-        self.save_startup_button.configure(state='normal')
         if self.controller.visit is None:
             self._set_stage('Ready. Press Send to execute the query.')
 
     def startup_sql_failed(self, error):
-        self.save_startup_button.configure(state='normal')
         self._set_stage(f'Could not load startup SQL: {error}')
 
-    def save_startup_sql(self):
-        if not self.model or self.save_startup_button.instate(['disabled']):
-            return
-        self.editor.focus_set()
-        text = self.editor.get('1.0', 'end-1c')
-        self.save_startup_button.configure(state='disabled')
-        self._set_stage(f'Saving startup SQL for {self.model}…')
-
-        def completed(_):
-            self.save_startup_button.configure(state='normal')
-            action = 'saved' if text.strip() else 'cleared'
-            self._set_stage(f'Startup SQL {action} for {self.model}.')
-
-        def failed(error):
-            self.save_startup_button.configure(state='normal')
-            self._set_stage(f'Could not save startup SQL: {error}')
-
-        self.controller.save_startup_sql(text, completed=completed, failed=failed)
+    def startup_save_failed(self, error):
+        self._startup_save_error = f'Could not save startup SQL: {error}'
+        self._show_status()
 
     def initialize_main_split(self, event):
         # Pane weights govern resizing, but initial widths otherwise come from
@@ -552,13 +547,27 @@ class Navigator(ttk.Frame):
     def _set_stage(self, text):
         self._stage = text
         self._stage_started = time.monotonic()
-        self.status.set(text)
+        if self._open_row_feedback == 'shortcut':
+            self._open_row_feedback = None
+        self._show_status(text)
+
+    def show_open_row_feedback(self, source):
+        self._open_row_feedback = source
+        self._show_status()
+
+    def _show_status(self, status_text=None):
+        if status_text is not None:
+            self._status_text = status_text
+        text = self._status_text
+        if self._open_row_feedback and self._open_row_reason:
+            text = f'Open row: {self._open_row_reason}'
+        self.status.set(f'{text} {self._startup_save_error}' if self._startup_save_error else text)
 
     def _poll(self):
         self.controller.poll()
         if self.busy:
             elapsed = time.monotonic() - self._stage_started
-            self.status.set(f"{self._stage} ({elapsed:.1f}s)")
+            self._show_status(f"{self._stage} ({elapsed:.1f}s)")
         self._poll_id = self.after(40, self._poll)
 
     def destroy(self):
@@ -575,43 +584,25 @@ class Navigator(ttk.Frame):
         validate_limit(limit)
         return limit
 
-    def show_generated_sql(self, query=None, table=None):
+    def show_generated_sql(self, query=None):
         text = query.text if query is not None else ''
         self.generated_sql.configure(state='normal')
         self.generated_sql.delete('1.0', 'end')
         self.generated_sql.insert('1.0', text)
         self.generated_sql.configure(state='disabled')
-        self.generated_title.set(f'Generated SQL — {table}' if table else 'Generated SQL')
-        self.copy_sql_button.configure(state='normal' if text else 'disabled')
-
-    def copy_generated_sql(self):
-        text = self.generated_sql.get('1.0', 'end-1c')
         if text:
-            self.clipboard_clear()
-            self.clipboard_append(text)
-
-    def toggle_generated_sql(self):
-        if self._generated_visible:
-            self._generated_height = self.generated_pane.winfo_height()
-            self.generated_body.pack_forget()
-            self.generated_toggle.configure(text='Show')
-        else:
-            self.generated_body.pack(fill='both', expand=True)
-            self.generated_toggle.configure(text='Hide')
-        self._generated_visible = not self._generated_visible
-        self.update_idletasks()
-        height = self._generated_height if self._generated_visible else self.generated_pane.winfo_reqheight()
-        self.details.sashpos(1, max(self.details.sashpos(0) + 80, self.details.winfo_height() - height))
+            self.generated_sql.schedule_highlight()
 
     def clear_content(self):
+        self.detail_title.configure(text='Detail rows')
         self.show_generated_sql()
         self.open_button.configure(state="disabled")
-        self.open_row_button.configure(state='disabled')
         self.columns_button.configure(state='disabled')
         self.order_button.configure(state='disabled')
         if self.related_content is not None:
             self.related_content = None
             self.controller.change_selection()
+        self.update_open_row()
         for widget in self.sections.winfo_children():
             widget.destroy()
 
@@ -641,8 +632,7 @@ class Navigator(ttk.Frame):
         if not self.controller.can_move(offset):
             return
         self.capture_visit()
-        self.activate_visit(self.controller.move_history(offset))
-        self.results.focus_set()
+        self._show_opened_visit(self.controller.move_history(offset))
 
     def _before_open(self, limit):
         self.editor_modified()
@@ -658,6 +648,9 @@ class Navigator(ttk.Frame):
         return check_and_capture
 
     def _show_opened_visit(self, visit):
+        if self.editor.get('1.0', 'end-1c') != visit.query.text:
+            self.editor.delete('1.0', 'end')
+            self.editor.insert('1.0', visit.query.text)
         self.activate_visit(visit)
         self.results.focus_set()
 
@@ -677,32 +670,34 @@ class Navigator(ttk.Frame):
                                   before_open=self._before_open(limit), opened=self._show_opened_visit,
                                   failed=lambda exc: self._set_stage(f'Error: {exc}'))
 
+    def _row_unavailable_reason(self, section, selected):
+        if section is None:
+            return 'Select a linked table first.'
+        if section.primary_key_error:
+            return section.primary_key_error
+        if section.primary_key is None:
+            return 'Reading primary key…'
+        if not section.primary_key:
+            return 'This table has no declared primary key.'
+        if selected is None:
+            return 'Select a related row to open it.'
+        try:
+            self.controller.validate_row_key(section.primary_key, section.grid.selected_row())
+        except ValueError as exc:
+            return str(exc)
+        return ''
+
     def update_open_row(self, event=None):
         section = self.related_content
-        self.open_row_button.configure(state='disabled')
-        if section is None:
-            return
-        selected = section.grid.selected_index() if section.grid is not None else None
-        if selected != section.row_selection:
+        selected = section.grid.selected_index() if section is not None and section.grid is not None else None
+        if section is not None and selected != section.row_selection:
             section.row_selection = selected
             section.row_selection_revision += 1
-        if section.primary_key_error:
-            reason = section.primary_key_error
-        elif section.primary_key is None:
-            reason = 'Reading primary key…'
-        elif not section.primary_key:
-            reason = 'This table has no declared primary key.'
-        elif selected is None:
-            reason = 'Select a related row to open it.'
-        else:
-            try:
-                self.controller.validate_row_key(section.primary_key, section.grid.selected_row())
-            except ValueError as exc:
-                reason = str(exc)
-            else:
-                reason = ''
-                self.open_row_button.configure(state='normal')
-        section.open_row_hint.configure(text=f'Open row: {reason}' if reason else '')
+        self._open_row_reason = self._row_unavailable_reason(section, selected)
+        self.open_row_button.configure(state='disabled' if self._open_row_reason else 'normal')
+        if self._open_row_feedback == 'shortcut':
+            self._open_row_feedback = None
+        self._show_status()
 
     def load_primary_key(self, section):
         current = lambda: section is self.related_content
@@ -720,7 +715,9 @@ class Navigator(ttk.Frame):
     def open_row(self):
         section = self.related_content
         self.update_open_row()
-        if section is None or self.open_row_button.instate(['disabled']):
+        if self._open_row_reason:
+            if self._open_row_feedback != 'hover':
+                self.show_open_row_feedback('shortcut')
             return
         selected = section.grid.selected_index()
         try:
@@ -763,13 +760,62 @@ class Navigator(ttk.Frame):
         self.controller.open_table(ref, limit, current=dialog.current_request(), before_open=self._before_open(limit),
                                    opened=opened, failed=dialog.open_failed)
 
-    def manage_relationships(self):
+    def show_connect(self, profile=None, *, select_model=False):
+        if self.connect_dialog is not None and self.connect_dialog.winfo_exists():
+            self.connect_dialog.lift()
+            if select_model:
+                self.connect_dialog.select_profile(self.model, profile or self.profile_name)
+            return
+        self.connect_dialog = ConnectDialog(self, self.model, self.controller, profile=profile or self.profile_name,
+                                            connected=self.connected, profile_changed=self.profile_changed)
+
+    def profile_changed(self, model, previous, name):
+        if model != self.model:
+            return
+        if previous is not None and previous == self.profile_name:
+            self.profile_name = name
+            label = f'{model} / {name}' if name is not None else f'{model} (profile deleted)'
+            self.winfo_toplevel().title(f'Database Navigator {__version__} — {label} (read-only)')
+
+        self.refresh_model()
+
+    def show_model(self):
+        if self.model_dialog is not None and self.model_dialog.winfo_exists():
+            self.model_dialog.lift()
+            self.model_dialog.reload()
+            return
+        self.model_dialog = ModelDialog(self, self.model, self.controller.load_model_overview,
+                                       self.edit_model_property, self.manage_relationships,
+                                       load_links=self.controller.load_model_links, sql_font=self._editor_font,
+                                       current_profile=lambda: self.profile_name,
+                                       open_connections=lambda name: self.show_connect(name, select_model=True))
+
+    def refresh_model(self):
+        if self.model_dialog is not None and self.model_dialog.winfo_exists():
+            self.model_dialog.reload()
+
+    def edit_model_property(self, dialog, table, name):
+        if table is None:
+            return
+
+        def refresh():
+            section = self.related_content
+            if section and section.link.ref == table:
+                self.select_row()
+
+        editor = self.controller.settings_editor(table, name, current=lambda: (
+            dialog.winfo_exists() and dialog.tabs.select() == str(dialog.table_tab) and dialog.selected_table() == table), refresh=refresh)
+        self.open_property_dialog(dialog, table, name, editor, lambda: dialog.status.set(''),
+                                  lambda exc: dialog.status.set(str(exc)))
+
+    def manage_relationships(self, selected=None):
         if not self.model:
             return
         if self.relationship_dialog is not None and self.relationship_dialog.winfo_exists():
             self.relationship_dialog.lift()
             return
-        self.relationship_dialog = RelationshipDialog(self, self.controller.relationship_editor())
+        self.relationship_dialog = RelationshipDialog(self.model_dialog, self.controller.relationship_editor(),
+                                                      selected=selected)
 
     def edit_property(self, property_name):
         section = self.related_content
@@ -782,50 +828,56 @@ class Navigator(ttk.Frame):
             section.link, property_name, current=lambda: section is self.related_content, refresh=self.select_row)
         self._set_stage(f'Loading columns for {section.link.display_table}…')
 
+        self.open_property_dialog(self, section.link, property_name, editor, self.related_status,
+                                  lambda exc: self._set_stage(f'Error: {exc}'))
+
+    def open_property_dialog(self, parent, target, property_name, editor, loaded, failed):
         def ready(columns, selected, error):
-            self.related_status()
+            loaded()
             dialog_type = {'columns': ColumnsDialog, 'order_by': OrderDialog}[property_name]
-            self.property_dialog = dialog_type(self, section.link, columns, selected, save, error=error)
+            self.property_dialog = dialog_type(parent, target, columns, selected, save, error=error)
 
         def save(dialog, choices):
-            editor.save(choices, completed=dialog.destroy, failed=dialog.failed, current=dialog.winfo_exists)
+            def saved():
+                dialog.destroy()
+                self.refresh_model()
 
-        editor.load(completed=ready, failed=lambda exc: self._set_stage(f'Error: {exc}'))
+            editor.save(choices, completed=saved, failed=dialog.failed, current=dialog.winfo_exists)
+
+        editor.load(completed=ready, failed=failed)
 
     def send_from_button(self):
         self.editor.focus_set()
         return self.send()
 
-    def send(self, event=None, *, navigation=None, focus_results=False):
+    def send(self, event=None, *, focus_results=False):
+        self.completion.dismiss()
         try:
             limit = self.row_limit()
-            query = self.controller.query_for_text(self.editor.get("1.0", "end-1c"), navigation)
+            query = self.controller.query_for_text(self.editor.get("1.0", "end-1c"))
         except ValueError as exc:
             self._set_stage(f"Error: {exc}")
             return "break"
         self.capture_visit()
         visit = self.controller.add_visit(query, limit)
-        self.activate_visit(visit, focus_results=focus_results)
-        if navigation is not None:
-            self.results.focus_set()
+        self.activate_visit(visit, focus_results=focus_results, remember_sql=True)
         return "break"
 
     def reset_metadata(self):
         self.controller.reset_metadata()
 
     def show_reset_metadata(self, visit):
+        self.refresh_model()
+        self.completion.reset()
         if visit is not None and visit.rows is not None:
-            # Reuse main rows and preserve unsent editor changes.
-            text = self.editor.get("1.0", "end-1c")
             self.activate_visit(visit)
-            self.editor.delete("1.0", "end")
-            self.editor.insert("1.0", text)
         elif visit is None:
             self._set_stage("Metadata cache cleared. Press Send to execute the query.")
         if self.table_dialog is not None and self.table_dialog.winfo_exists():
             self.table_dialog.reload()
 
-    def activate_visit(self, visit, *, focus_results=False):
+    def activate_visit(self, visit, *, focus_results=False, remember_sql=False):
+        self.completion.dismiss()
         self.controller.begin_visit()
         self._last_selection = None
         self.clear_sections()
@@ -835,12 +887,8 @@ class Navigator(ttk.Frame):
         self.related_search.set(visit.search)
         self.related_direction.set(visit.direction)
         self._relationship_error = None
+        self._startup_save_error = None
         self.results.show((), [])
-        # Sending the current SQL must not move the caret or disturb selection,
-        # scrolling, or undo. Replace editor text only when navigating to other SQL.
-        if self.editor.get('1.0', 'end-1c') != visit.query.text:
-            self.editor.delete("1.0", "end")
-            self.editor.insert("1.0", visit.query.text)
         self.limit.set(str(visit.limit))
         self.history_buttons()
         table = self.controller.current_table
@@ -892,6 +940,8 @@ class Navigator(ttk.Frame):
             visit, rows_ready=rows_ready, links_ready=metadata_ready,
             defaults_ready=self.related_direction.set,
             query_failed=query_failed,
+            startup_save_failed=self.startup_save_failed if remember_sql else None,
+            startup_saved=self.refresh_model,
             metadata_failed=metadata_failed, status=self._set_stage)
 
     def change_limit(self, event=None):
@@ -918,16 +968,13 @@ class Navigator(ttk.Frame):
         if section is not None:
             self.open_row_button.configure(state='disabled')
             selected = bool(self.results.selected_index() is not None and self.rows)
-            section.open_button.configure(state="normal" if selected else "disabled")
+            self.open_button.configure(state="normal" if selected else "disabled")
             self.load_related(section)
         self.related_status(reset_timer=True)
 
     def populate_related(self):
-        self.related_list.delete(*self.related_list.get_children())
-        table = self.controller.current_table
-        for index in self.controller.visible_links(
-                self.links, self.related_search.get(), self.related_direction.get()):
-            self.related_list.insert("", "end", iid=str(index), values=(self.links[index].notation(table),))
+        visible = self.controller.visible_links(self.links, self.related_search.get(), self.related_direction.get())
+        show_relationship_rows(self.related_list, ((index, self.links[index].notation()) for index in visible))
 
     def filter_related(self, *_):
         self.controller.set_filters(search=self.related_search.get())
@@ -945,7 +992,7 @@ class Navigator(ttk.Frame):
     def save_navigation_default(self, link=None):
         self.controller.save_navigation_default(
             self.related_direction.get(), link,
-            lambda exc: self._set_stage(f'Could not save navigation default: {exc}'))
+            lambda exc: self._set_stage(f'Could not save navigation default: {exc}'), saved=self.refresh_model)
 
     def confirm_related_selection(self, event):
         # Clicking the already-highlighted automatic fallback is also a deliberate choice.
@@ -986,9 +1033,9 @@ class Navigator(ttk.Frame):
         self.related_index = index
         self.update_diagram()
         if index is not None:
-            table = self.controller.current_table
-            self.related_content = RelatedContent(self.sections, self.links[index], table, self.open_button)
-            self.related_content.pack(fill="both", expand=True, pady=(8, 0))
+            self.related_content = RelatedContent(self.sections, self.links[index])
+            self.detail_title.configure(text=f'Table: {self.links[index].display_table}')
+            self.related_content.pack(fill="both", expand=True)
             self.load_primary_key(self.related_content)
             if self.model:
                 self.columns_button.configure(state='normal')
@@ -1015,7 +1062,7 @@ class Navigator(ttk.Frame):
             self._set_stage(text)
         else:
             self._stage = text
-            self.status.set(text)
+            self._show_status(text)
 
     def load_related(self, section):
         self.show_generated_sql()
@@ -1048,28 +1095,94 @@ class Navigator(ttk.Frame):
 
         self.controller.load_related(
             section.link, row, limit,
-            prepared=lambda query: self.show_generated_sql(query, section.link.display_table),
+            prepared=self.show_generated_sql,
             completed=complete, failed=lambda exc: complete(error=exc), current=lambda: section is self.related_content)
 
 
+class Desktop:
+    """Own one browser session at a time and hand off a verified pool on switch."""
+
+    def __init__(self, root, path):
+        self.root = root
+        self.session = Navigation(None, application_database=path)
+        self.browser = None
+        self.dialog = None
+        root.title(f'Database Navigator {__version__}')
+        self.message = ttk.Label(root, text='Loading saved connections…', padding=24)
+        self.message.pack()
+        self.controller = NavigationController(self.session, BrowsingState())
+        self.controller.startup_connection(completed=self.restore, failed=lambda exc: self.choose(None, None, exc))
+        self.poll_startup()
+
+    def poll_startup(self):
+        if self.controller.closed:
+            return
+        self.controller.poll()
+        self.root.after(40, self.poll_startup)
+
+    def restore(self, selection):
+        model, name, conninfo = selection
+        if name is None:
+            self.choose(model, None)
+            return
+        self.message.configure(text=f'Connecting to {model} / {name}…')
+        self.controller.connect_profile(model, name, conninfo, (name, conninfo),
+                                        completed=lambda _: self.connected(),
+                                        failed=lambda exc: self.choose(model, name, exc))
+
+    def choose(self, model, name, error=None):
+        self.message.configure(text='Choose a connection to open the browser.')
+        self.dialog = ConnectDialog(self.root, None, self.controller, initial_model=model, profile=name,
+                                    error=error, connected=self.connected, close=self.root.destroy)
+
+    def connected(self):
+        # Finish the current UI callback before destroying its widgets and timer.
+        self.root.after_idle(self.replace_browser)
+
+    def replace_browser(self):
+        if self.browser is None:
+            self.controller.close()
+            if self.dialog is not None:
+                self.dialog.destroy()
+                self.dialog = None
+        else:
+            self.browser.destroy()
+            self.browser = None
+        self.message.configure(text='Opening browser…')
+        self.message.pack()
+        self.open_when_ready()
+
+    def open_when_ready(self):
+        if not self.session.workers_stopped():
+            self.root.after(20, self.open_when_ready)
+            return
+        self.session = self.session.next_browser()
+        self.message.pack_forget()
+        self.browser = Navigator(self.root, self.session, connected=self.connected)
+
+    def close(self):
+        self.session.close(wait=True)
+
+
 def main():
-    parser = connection_parser("Read-only SQLite/PostgreSQL Database Navigator")
-    parser.add_argument('--model', default='default',
-                        help='Shared database model used for preferences and relationships (default: default)')
+    parser = argparse.ArgumentParser(description="Read-only PostgreSQL Database Navigator")
+    parser.add_argument("--version", action="version", version=f"Database Navigator {__version__}")
     parser.add_argument('--application-database', default=DEFAULT_DATABASE,
                         help='Local SQLite preferences file (default: database-navigator.sqlite)')
-    args = parser.parse_args()
+    # Avoid echoing retired positional connection strings, which can contain credentials.
+    args, unknown = parser.parse_known_args()
+    if unknown:
+        parser.error('Unknown startup argument. Choose a PostgreSQL connection in the Connect dialog.')
     try:
-        navigation = open_navigation(args.connection, backend=args.backend, model=args.model,
-                                     application_database=args.application_database)
+        path = validate_application_database(args.application_database)
     except ValueError as exc:
         parser.exit(1, f"Error: {exc}\n")
+    root = tk.Tk()
+    desktop = Desktop(root, path)
     try:
-        root = tk.Tk()
-        Navigator(root, navigation)
         root.mainloop()
     finally:
-        navigation.close()
+        desktop.close()
 
 
 if __name__ == "__main__":

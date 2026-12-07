@@ -14,14 +14,16 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Glue between UI-owned browsing state and asynchronous backend operations.
+"""Glue between UI-owned browsing state and asynchronous navigation operations.
 
 The owning thread calls poll(); all result callbacks run on that same thread.
 Callbacks receive data, never workers or database connections. Views may add
 validity predicates for focus, editor revisions and the lifetime of a dialog.
 """
 
-from .navigation import Navigation, Query, default_link_index, validate_limit
+from .navigation import Navigation
+from .query import Query, validate_limit
+from .relationships import default_link_index
 from .ui_state import BrowsingState, Visit, NavigationDefaults
 from .worker import PendingTasks
 
@@ -61,6 +63,9 @@ class NavigationController:
     def queue_ordered(self, operation, args, completed, failed, current=lambda: True):
         self.tasks.queue_ordered(operation, args, completed, failed, current)
 
+    def read_after_saves(self, operation, args, completed, failed, current):
+        self.tasks.queue_ordered(operation, args, completed, failed, current, wait=False)
+
     def poll(self):
         self.tasks.poll()
 
@@ -69,15 +74,12 @@ class NavigationController:
         self.navigation.close()
         self._before_metadata_reset = self._metadata_reset = None
 
-    def query_for_text(self, text, navigation=None):
-        if navigation is not None:
-            query = navigation
-        else:
-            if not text.strip():
-                raise ValueError('Enter a SELECT query before pressing Send.')
-            previous = self.visit.query if self.visit else None
-            # An unchanged generated query retains bound values on Send.
-            query = previous if previous and previous.text == text else Query(text, text)
+    def query_for_text(self, text):
+        if not text.strip():
+            raise ValueError('Enter a SELECT query before pressing Send.')
+        previous = self.visit.query if self.visit else None
+        # An unchanged generated query retains bound values on Send.
+        query = previous if previous and previous.text == text else Query(text, text)
         self.navigation.base_table(query)
         return query
 
@@ -114,7 +116,7 @@ class NavigationController:
     def begin_visit(self):
         self.state.request_revision += 1
         self.state.selection_revision += 1
-        self.tasks.cancel_reads()
+        self.tasks.cancel_reads(stale_only=True)
 
     def change_selection(self):
         self.state.selection_revision += 1
@@ -153,13 +155,47 @@ class NavigationController:
 
     def table_preference_editor(self, link, name, *, current, refresh):
         """Bind a Columns or Sort order editor to its original relationship pane."""
-        return TablePreferenceEditorController(self, link, name, current=current, refresh=refresh)
+        return self.settings_editor(link, name, current=self._navigation_current(current, selection=False),
+                                    refresh=refresh)
+
+    def settings_editor(self, target, name, *, current, refresh):
+        return TablePreferenceEditorController(self, target, name, current=current, refresh=refresh)
+
+    def load_model_settings(self, *, completed, failed, current):
+        self.queue_ordered(self.navigation.model_settings, (), completed, failed, current)
+
+    def load_model_overview(self, *, completed, failed, current):
+        self.queue_ordered(self.navigation.model_overview, (), completed, failed, current)
+
+    def load_model_links(self, table, *, completed, failed, current):
+        self.submit(self.navigation.navigation_links, (table,), completed, failed, current)
 
     def load_startup_sql(self, *, completed, failed):
-        self.queue_ordered(self.navigation.startup_sql, (), completed, failed)
+        self.queue_ordered(self.navigation.open_model, (), completed, failed)
 
-    def save_startup_sql(self, text, *, completed, failed):
-        self.queue_ordered(self.navigation.save_startup_sql, (text,), completed, failed)
+    def connection_catalog(self, **callbacks):
+        self.queue_ordered(self.navigation.connection_catalog, (), **callbacks)
+
+    def create_model(self, name, **callbacks):
+        self.submit(self.navigation.create_model, (name,), **callbacks)
+
+    def remove_model(self, name, **callbacks):
+        self.submit(self.navigation.remove_model, (name,), **callbacks)
+
+    def save_connection(self, model, name, conninfo, previous, **callbacks):
+        self.submit(self.navigation.save_connection, (model, name, conninfo, previous), **callbacks)
+
+    def remove_connection(self, model, previous, **callbacks):
+        self.submit(self.navigation.remove_connection, (model, previous), **callbacks)
+
+    def startup_connection(self, **callbacks):
+        self.submit(self.navigation.startup_connection, (), **callbacks)
+
+    def connect_profile(self, model, name, text, previous, password=None, **callbacks):
+        self.submit(self.navigation.connect_profile, (model, name, text, previous, password), **callbacks)
+
+    def test_connection(self, conninfo, password=None, **callbacks):
+        self.submit(self.navigation.test_connection, (conninfo, password), **callbacks)
 
     def load_diagram(self, *, completed, failed, current):
         """Deliver the current visit's diagram while its relationship snapshot is valid."""
@@ -170,10 +206,6 @@ class NavigationController:
         active = self._navigation_current(
             lambda: self.visit is visit and visit.links is links and current(), selection=False)
         self.submit(self.navigation.relationship_diagram, (self.current_table,), completed, failed, active)
-
-    def diagram_table_key(self, schema, table):
-        """Identify the same diagram node across different relationship endpoints."""
-        return self.navigation.table_key(schema, table)
 
     @staticmethod
     def visible_links(links, search, direction):
@@ -189,7 +221,7 @@ class NavigationController:
         return candidate if candidate in visible else None
 
     def load_visit(self, visit, *, rows_ready, links_ready, defaults_ready,
-                   query_failed, metadata_failed, status):
+                   query_failed, metadata_failed, status, startup_save_failed=None, startup_saved=lambda: None):
         current = self._navigation_current(lambda: True, selection=False)
         table = self.navigation.base_table(visit.query)
 
@@ -244,8 +276,8 @@ class NavigationController:
                 return
             if self.navigation.model and visit.defaults is None:
                 status(f'Loading navigation defaults for {table}…')
-                self.queue_ordered(self.navigation.navigation_defaults, (table,),
-                                   loaded_defaults, metadata_failed, current)
+                self.read_after_saves(self.navigation.navigation_defaults, (table,),
+                                      loaded_defaults, metadata_failed, current)
             else:
                 discover()
 
@@ -253,16 +285,30 @@ class NavigationController:
             visit.error = str(exc)
             query_failed(exc)
 
+        def sent(outcome):
+            _, save_error = outcome
+            if save_error is None:
+                startup_saved()
+            elif current():
+                startup_save_failed(save_error)
+
         if visit.rows is not None:
             loaded_rows((visit.columns, visit.rows))
         elif visit.error:
             query_failed(visit.error)
         else:
             status(f'Executing query for {table}…')
-            self.submit(self.navigation.query, (visit.query.statement, visit.limit, visit.query.parameters),
-                        loaded_rows, failed, current)
+            if startup_save_failed is not None:
+                rows, completion = self.navigation.start_editor_query(visit.query, visit.limit)
+                self.tasks.watch(rows, loaded_rows, failed, current)
+                # The row future already reports query errors. A successful save
+                # can refresh the model even after the user leaves this visit.
+                self.tasks.watch(completion, sent, lambda exc: None)
+            else:
+                self.submit(self.navigation.query, (visit.query.statement, visit.limit, visit.query.parameters),
+                            loaded_rows, failed, current)
 
-    def save_navigation_default(self, direction, link, failed):
+    def save_navigation_default(self, direction, link, failed, *, saved=lambda: None):
         visit = self.visit
         if not self.navigation.model or visit is None or visit.defaults is None:
             return
@@ -274,6 +320,7 @@ class NavigationController:
 
         def completed(_):
             defaults.complete(token, succeeded=True)
+            saved()
 
         def error(exc):
             defaults.complete(token, succeeded=False)
@@ -307,8 +354,11 @@ class NavigationController:
         return lambda: revision == self.state.open_revision and navigation_current()
 
     def list_tables(self, *, completed, failed, current):
-        """Load the chooser's catalog after pending preference operations."""
-        self.queue_ordered(self.navigation.list_tables, (), completed, failed, current)
+        """Catalog discovery is independent of local settings."""
+        self.submit(self.navigation.list_tables, (), completed, failed, current)
+
+    def table_completions(self, *, completed, failed, current):
+        self.submit(self.navigation.table_completions, (), completed, failed, current)
 
     def _accept_open(self, query, limit, before_open, opened, failed):
         """Commit the prepared query and its original limit together."""
@@ -337,7 +387,7 @@ class NavigationController:
                 return
             self._accept_open(query, limit, before_open, opened, failed)
 
-        self.queue_ordered(self.navigation.table_query, (ref, limit), prepared, failed, current)
+        self.read_after_saves(self.navigation.table_query, (ref, limit), prepared, failed, current)
 
     def open_link(self, link, row, limit, *, by_primary_key=False, current, before_open, opened, failed):
         """Open the linked table or one row as a visit while its selection is current."""
@@ -368,7 +418,7 @@ class TablePreferenceEditorController:
         self._name = name
         browser._preference_request += 1
         self._request = browser._preference_request
-        self._pane_current = browser._navigation_current(current, selection=False)
+        self._pane_current = current
         self._refresh = refresh
 
     def load(self, *, completed, failed):
@@ -379,8 +429,8 @@ class TablePreferenceEditorController:
             columns, settings = result
             completed(columns, settings.get(self._name), settings.get(f'{self._name}_error', ''))
 
-        self._browser.queue_ordered(self._browser.navigation.table_preferences, (self._link,),
-                                    loaded, failed, current)
+        self._browser.read_after_saves(self._browser.navigation.table_preferences, (self._link,),
+                                       loaded, failed, current)
 
     def save(self, choices, *, completed, failed, current):
         """Persist the original target. Only a live dialog receives the outcome."""
@@ -404,7 +454,6 @@ class RelationshipEditorController:
     def __init__(self, browser: NavigationController):
         self._browser = browser
         self.model = browser.navigation.model
-        self.supports_schemas = browser.navigation.supports_schemas
         visit = browser.visit
         self.child = browser.navigation.initial_child_table(visit.query if visit else None)
 
@@ -413,8 +462,8 @@ class RelationshipEditorController:
                                     completed, failed, current)
 
     def load_columns(self, child, parent, *, completed, failed, current):
-        self._browser.queue_ordered(self._browser.navigation.relationship_endpoints, (child, parent),
-                                    completed, failed, current)
+        self._browser.submit(self._browser.navigation.relationship_endpoints, (child, parent),
+                             completed, failed, current)
 
     def _change(self, operation, args, completed, failed, current):
         # Once accepted, a write belongs to the window. Refresh even if its

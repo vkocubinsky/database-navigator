@@ -1,5 +1,126 @@
 # Changelog
 
+## 0.11.0
+
+### Connections and startup
+
+- Run `./launch.sh` or `launch.bat` to reopen the last successfully connected
+  profile. Remove `--model`, `--connection`, and positional connection strings
+  from existing launch commands. If a connection was defined only in a launcher,
+  enter it once in **Connect…**. Existing 0.10.0 models and settings carry over
+  automatically. A new application database starts with a model named `default`.
+- A model can have several named PostgreSQL profiles that share its startup SQL,
+  table settings, and custom relationships. In **Connect…**, create a model or
+  add, edit, rename, and delete its profiles. Deleting a model requires
+  confirmation and removes its profiles and saved settings together.
+- Enter host, port, database, and user separately, or use **Advanced connection
+  string** for a PostgreSQL URL or libpq options such as `service=staging`.
+  The optional masked **Password** field works in both modes. Entered passwords
+  stay in memory for the session. Leave it blank to use existing libpq credentials.
+- **Save connection** works offline. **Test connection** runs a read-only check
+  while keeping the current session and remembered profile. **Connect**, beside
+  **Close**, verifies the new pool, remembers the choice, and closes the dialog.
+  A successful switch closes the old pool and starts a fresh history with the
+  selected model’s startup SQL. A failed switch preserves the current session.
+  If automatic reconnection fails at startup, the dialog opens on the failed profile.
+
+### Model settings and browsing
+
+- Open **Model…** before or after running a query. **Model settings** shows three
+  full-width sections in order. **Startup SQL** uses the Free SQL editor’s syntax
+  highlighting. **Custom relationships** opens the selected mapping in **Manage
+  relationships…**. **Connections** marks this window’s active profile as
+  **Current**. Select another profile and click **Connect…** to review it before
+  switching.
+- **Table settings** shows saved columns in display order, sort keys, and navigation
+  defaults. Open the column or sort editor there to repair invalid saved positions.
+  The selected table is retained when switching tabs.
+- The relationship list shows one selectable `child(columns) → parent(columns)`
+  mapping per relationship in either browsing direction. Long composite mappings
+  scroll horizontally in the browser and **Manage relationships…**. If a saved
+  PostgreSQL mapping cannot be resolved, **Table settings** identifies the
+  foreign key and its declaring table.
+- **View diagram** moved to the **Master rows** header and opens the diagram for
+  the current master table.
+
+### Responsiveness and fixes
+
+- Each browser uses four PostgreSQL workers and one dedicated SQLite settings
+  worker with its own connection. Model settings can load while all four query
+  workers are busy. **Free SQL** displays results as soon as they arrive while
+  SQLite saves the startup query.
+- The model overview loads settings in a fixed number of local reads regardless
+  of table count. A failed refresh releases its read lock so other windows can
+  still save settings. Closing **From table…** or **Manage relationships…** now
+  releases the dialog’s data.
+- For Python callers, `wait()` and `as_completed()` now receive cancellation
+  notifications for queued jobs cancelled at shutdown and jobs submitted after
+  shutdown.
+
+## 0.10.0
+
+- Browser status messages now appear at the bottom of the window. The **Open row**
+  hint has moved there from Detail rows. Hover over the disabled button or press
+  `o` in Detail rows to see why the row cannot be opened.
+
+- **Choose table…** is now **From table…**, immediately to the left of **Send**
+  in the Free SQL header.
+
+- The right pane starts at 40% Relationship, 40% Table, and 20% Generated SQL.
+  Drag either divider to adjust the split.
+
+- The detail pane shows the linked table name. The full column mapping appears
+  in the **Relationship** list.
+
+- **Free SQL** recognizes `-- derived:` only in standalone line comments.
+- **Reset cache** preserves the Free SQL caret, selection, scroll position,
+  and undo history.
+- Clicking a relationship saves the selected default once per click.
+
+- **Generated SQL** is always visible below the detail rows and uses the same
+  font size as **Free SQL**. The **Show SQL** and
+  **Hide SQL** controls have been removed. Drag the divider to resize the preview.
+
+- Run `python migration.py [settings-file]` once to upgrade existing settings.
+  Remembered PostgreSQL and custom relationships now use stable names.
+  The migration omits remembered links from browsed SQLite databases.
+
+- The desktop browser now supports PostgreSQL only. Remove `--backend postgresql`
+  from existing commands. The temporary metadata CLI has been removed. Navigator
+  continues to use the same local SQLite file for preferences, saved queries,
+  and custom relationships.
+- Python callers can use `PostgreSQLDataAccess` in `database` for metadata
+  and read-only queries. `QueryGenerator()` and the settings APIs now use
+  PostgreSQL naming rules directly and take no dialect argument.
+- Rerun `./setup-env.sh` or `setup-env.bat` when upgrading to install
+  `psycopg-pool`. PostgreSQL reads borrow checked, read-only connections on
+  demand. An unhealthy idle connection is replaced on checkout. If a query
+  fails during execution, Navigator reports the error without replaying it.
+- Python integrations using `DatabasePool` should import `DatabaseWorkers`
+  from `database_navigator.worker`. Use `PostgreSQLDataAccess.table()` and
+  `.details()` for direct metadata reads, and `DiagramDialog(parent, select)`
+  when opening the diagram.
+
+## 0.9.0
+
+- **Free SQL** suggests table and view names after `FROM` and `JOIN`, including
+  schema-qualified names in PostgreSQL. Use the arrow keys to select a match,
+  then press Tab or Enter to insert it. Escape dismisses the list.
+- The default layout gives detail rows more space. **Generated SQL** starts
+  collapsed. Click **Show SQL** beside the related table to see its query below
+  the rows. The preview stays open as you browse until you click **Hide SQL**.
+  The preview’s **Copy** button has been removed. **Open table** (Ctrl+O from
+  Detail rows) still opens the query in **Free SQL**.
+- **Manage relationships** keeps **Save relationship** and **Close** visible
+  when the dialog opens and when you resize it.
+- **Free SQL** and the **Generated SQL** preview now highlight SQL keywords,
+  strings, numbers, and comments. The colors adapt to light and dark backgrounds.
+- **Free SQL** and its table-name suggestions now share a monospace font two
+  points larger than the system default.
+- The **Set as startup** button has been removed. **Free SQL** remembers the
+  last query you ran successfully with **Send** or a Send shortcut. The next
+  time you open the same model, the editor restores that SQL and waits for Send.
+
 ## 0.8.0
 
 - The UI and JSON metadata CLI now accept `--backend sqlite` or

@@ -38,6 +38,11 @@ class TableRef:
         _identifier(self.name)
 
 
+    @property
+    def display_table(self):
+        return f'{self.schema}.{self.name}'
+
+
 @dataclass(frozen=True)
 class TableSummary:
     """A catalog entry without column or relationship discovery."""
@@ -99,6 +104,11 @@ class Relationship:
                 _identifier(column)
         if self.origin not in ('database', 'user_defined'):
             raise ValueError('Unknown relationship origin.')
+
+
+    def notation(self):
+        return (f"{self.child_table.display_table}({', '.join(self.child_key)}) → "
+                f"{self.parent_table.display_table}({', '.join(self.parent_key)})")
 
 
 @dataclass(frozen=True)
