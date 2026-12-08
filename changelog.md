@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.0
+
+- The README now shows a customer's rentals and the inventory relationship
+  diagram from the PostgreSQL Sakila sample, with a link to the jOOQ dataset.
+
 ## 0.12.0
 
 - In **Connect…**, use **Rename…** to change a model’s name. Its connections,

@@ -13,14 +13,12 @@ Browse customers and their rentals, with the generated relationship query visibl
 
 ![Sakila customers, related rentals, and generated SQL in Database Navigator](images/sakila-browsing.png)
 
-See a table's direct parents and children, including the columns linking them:
+Each inventory record identifies a film and a store. Rentals refer back to it by inventory ID.
 
-![Relationship diagram for Sakila's customer table, linking address, store, payment, and rental](images/sakila-relationships.png)
+![PostgreSQL relationship diagram showing public.inventory linked to film, store, and rental](images/sakila-relationships.png)
 
-These screenshots show the Sakila sample database in an earlier version of Navigator on macOS. Demo data comes from
-[Bradley Grant's SQLite port of Sakila](https://github.com/bradleygrant/sakila-sqlite3/tree/9394b42d13888c3d3d3d56cd7e9c84fadafb71c7),
-originally developed by the MySQL team, with port credits to jOOQ and DB Software
-Laboratory. The upstream repository contains its license and source notices.
+These screenshots show Navigator on macOS browsing the PostgreSQL port of the
+MySQL Sakila sample database. [jOOQ PostgreSQL schema and sample data](https://github.com/jOOQ/sakila/tree/e089a5b1ec9af0df7a9c6a5d47d49fa1736a4e84/postgres-sakila-db).
 
 ## Setup
 
