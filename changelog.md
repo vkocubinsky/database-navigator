@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.0
+
+- The README setup instructions now include the public repository’s HTTPS clone URL.
+
 ## 0.13.0
 
 - The README now shows a customer's rentals and the inventory relationship

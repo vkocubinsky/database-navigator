@@ -26,11 +26,10 @@ Install Python 3.14 or newer with tkinter available from your Python/system
 installation. Use the `.sh` scripts on macOS/Linux (Bash required), or the `.bat`
 scripts in Windows Command Prompt.
 
-Clone the repository, optionally with only its latest history. Replace
-`<repository-url>` with this repository's Git clone URL:
+Clone the repository. Omit `--depth 1` if you want the full commit history.
 
 ```sh
-git clone --depth 1 <repository-url> database-navigator
+git clone --depth 1 https://github.com/vkocubinsky/database-navigator.git
 cd database-navigator
 ```
 
