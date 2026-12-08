@@ -23,9 +23,10 @@ from itertools import groupby
 import os
 import sqlite3
 
+from .app_paths import DEFAULT_DATABASE
 from .connection_settings import profile_conninfo
 from .metadata_models import Relationship, TableRef
-from .query import postgres_identifier
+from .query import postgres_identifier, validate_limit
 from .storage_models import NavigationDefault, StoredColumn, StoredOrder, StoredRelationship, TableSettings
 
 
@@ -37,23 +38,14 @@ __all__ = [
 ]
 
 
-DEFAULT_DATABASE = "database-navigator.sqlite"
-
-
-# These existing tables identify their model by name. Relationship columns
-# are owned by their relationship and already cascade on deletion.
-_MODEL_TABLES = ('table_property', 'model_property', 'table_column', 'table_order',
-                 'table_relationship_selection', 'model_relationship')
-
-
 MODEL_RELATIONSHIP_INDEX = """
     CREATE UNIQUE INDEX IF NOT EXISTS model_relationship_model_id
-    ON model_relationship (model, relationship_id)
+    ON model_relationship (model_id, relationship_id)
 """
 
 RELATIONSHIP_SELECTION_SCHEMA = """
     CREATE TABLE IF NOT EXISTS table_relationship_selection (
-        model TEXT NOT NULL,
+        model_id INTEGER NOT NULL REFERENCES model(model_id) ON DELETE CASCADE,
         schema_name TEXT NOT NULL,
         table_name TEXT NOT NULL,
         direction TEXT NOT NULL CHECK (direction IN ('parent', 'child')),
@@ -62,9 +54,9 @@ RELATIONSHIP_SELECTION_SCHEMA = """
         constraint_name TEXT,
         declaring_schema TEXT,
         declaring_table TEXT,
-        PRIMARY KEY (model, schema_name, table_name, direction),
-        FOREIGN KEY (model, relationship_id)
-            REFERENCES model_relationship (model, relationship_id) ON DELETE CASCADE,
+        PRIMARY KEY (model_id, schema_name, table_name, direction),
+        FOREIGN KEY (model_id, relationship_id)
+            REFERENCES model_relationship (model_id, relationship_id) ON DELETE CASCADE,
         CHECK (
             (relationship_type = 'custom' AND relationship_id IS NOT NULL AND constraint_name IS NULL)
             OR (relationship_type = 'pg' AND relationship_id IS NULL
@@ -85,8 +77,8 @@ _SELECTION_ROWS = """
 SELECT s.schema_name, s.table_name, s.direction, s.relationship_type, s.relationship_id, s.constraint_name,
        coalesce(s.declaring_schema, r.child_schema), coalesce(s.declaring_table, r.child_table)
 FROM table_relationship_selection s
-LEFT JOIN model_relationship r USING (model, relationship_id)
-WHERE s.model = ?
+LEFT JOIN model_relationship r USING (model_id, relationship_id)
+WHERE s.model_id = ?
 """
 
 
@@ -134,27 +126,35 @@ class ApplicationStore:
                 """).fetchone():
                     raise ValueError('This application database uses the old relationship schema. '
                                      'Choose a fresh application database.')
+                for table in ('model', 'table_property', 'model_relationship'):
+                    columns = self._connection.execute(f'PRAGMA table_info({table})').fetchall()
+                    if columns and 'model_id' not in {column[1] for column in columns}:
+                        raise ValueError('This settings file uses the older model-name schema. '
+                                         'Open a converted file or choose a new settings file.')
+                self._connection.execute("""CREATE TABLE IF NOT EXISTS model (
+                    model_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    model_name TEXT NOT NULL UNIQUE)""")
                 self._connection.execute("""
                     CREATE TABLE IF NOT EXISTS table_property (
-                        model TEXT NOT NULL,
+                        model_id INTEGER NOT NULL REFERENCES model(model_id) ON DELETE CASCADE,
                         schema_name TEXT NOT NULL,
                         table_name TEXT NOT NULL,
                         property_name TEXT NOT NULL,
                         property_value TEXT NOT NULL,
-                        PRIMARY KEY (model, schema_name, table_name, property_name)
+                        PRIMARY KEY (model_id, schema_name, table_name, property_name)
                     )
                 """)
                 self._connection.execute("""
                     CREATE TABLE IF NOT EXISTS model_property (
-                        model TEXT NOT NULL,
+                        model_id INTEGER NOT NULL REFERENCES model(model_id) ON DELETE CASCADE,
                         property_name TEXT NOT NULL,
                         property_value TEXT NOT NULL,
-                        PRIMARY KEY (model, property_name)
+                        PRIMARY KEY (model_id, property_name)
                     )
                 """)
                 self._connection.execute("""
                     CREATE TABLE IF NOT EXISTS model_relationship (
-                        model TEXT NOT NULL,
+                        model_id INTEGER NOT NULL REFERENCES model(model_id) ON DELETE CASCADE,
                         relationship_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (relationship_id > 0),
                         parent_schema TEXT NOT NULL,
                         parent_table TEXT NOT NULL,
@@ -177,129 +177,168 @@ class ApplicationStore:
                 if self._connection.execute("""
                     SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'table_navigation_default'
                 """).fetchone():
-                    raise ValueError('Run migration.py on the settings database to upgrade its remembered relationships.')
+                    raise ValueError('This settings file uses an older relationship schema.')
                 self._connection.execute(MODEL_RELATIONSHIP_INDEX)
                 self._connection.execute(RELATIONSHIP_SELECTION_SCHEMA)
                 self._connection.execute("""
                     CREATE TABLE IF NOT EXISTS table_column (
-                        model TEXT NOT NULL,
+                        model_id INTEGER NOT NULL REFERENCES model(model_id) ON DELETE CASCADE,
                         schema_name TEXT NOT NULL,
                         table_name TEXT NOT NULL,
                         column_name TEXT NOT NULL,
                         position INTEGER NOT NULL CHECK (typeof(position) = 'integer' AND position >= 0),
-                        PRIMARY KEY (model, schema_name, table_name, column_name),
-                        UNIQUE (model, schema_name, table_name, position)
+                        PRIMARY KEY (model_id, schema_name, table_name, column_name),
+                        UNIQUE (model_id, schema_name, table_name, position)
                     )
                 """)
                 self._connection.execute("""
                     CREATE TABLE IF NOT EXISTS table_order (
-                        model TEXT NOT NULL,
+                        model_id INTEGER NOT NULL REFERENCES model(model_id) ON DELETE CASCADE,
                         schema_name TEXT NOT NULL,
                         table_name TEXT NOT NULL,
                         column_name TEXT NOT NULL,
                         direction TEXT NOT NULL CHECK (direction IN ('ASC', 'DESC')),
                         position INTEGER NOT NULL CHECK (typeof(position) = 'integer' AND position >= 0),
-                        PRIMARY KEY (model, schema_name, table_name, column_name),
-                        UNIQUE (model, schema_name, table_name, position)
+                        PRIMARY KEY (model_id, schema_name, table_name, column_name),
+                        UNIQUE (model_id, schema_name, table_name, position)
                     )
                 """)
-                self._initialize_models()
+                self._connection.execute("""CREATE TABLE IF NOT EXISTS application_property (
+                    property_name TEXT NOT NULL PRIMARY KEY, property_value TEXT NOT NULL)""")
+                self._connection.execute("""CREATE TABLE IF NOT EXISTS model_connection (
+                    model_id INTEGER NOT NULL REFERENCES model(model_id) ON DELETE CASCADE,
+                    connection_name TEXT NOT NULL, conninfo TEXT NOT NULL,
+                    PRIMARY KEY (model_id, connection_name))""")
         except Exception:
             self._connection.close()
             raise
 
-    def _initialize_models(self):
-        db = self._connection
-        first_install = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='model'").fetchone() is None
-        db.execute('CREATE TABLE IF NOT EXISTS model (model TEXT NOT NULL PRIMARY KEY)')
-        db.execute("""CREATE TABLE IF NOT EXISTS application_property (
-            property_name TEXT NOT NULL PRIMARY KEY, property_value TEXT NOT NULL)""")
-        db.execute("""CREATE TABLE IF NOT EXISTS model_connection (
-            model TEXT NOT NULL REFERENCES model(model) ON DELETE CASCADE,
-            connection_name TEXT NOT NULL, conninfo TEXT NOT NULL,
-            PRIMARY KEY (model, connection_name))""")
-        if first_install:
-            for table in _MODEL_TABLES:
-                db.execute(f'INSERT OR IGNORE INTO model SELECT DISTINCT model FROM {table}')
-                # Existing settings APIs also accept model names supplied directly.
-                db.execute(f"""CREATE TRIGGER register_{table}_model AFTER INSERT ON {table}
-                    BEGIN INSERT INTO model VALUES (NEW.model) ON CONFLICT DO NOTHING; END""")
-
-    def remember_open_model(self, model):
+    def model_id(self, model, *, create=False):
+        """Resolve a public name or use the stable ID already held by a browser."""
+        if type(model) is int:
+            return model
         self._key(model)
-        with self._connection as db:
-            db.execute('INSERT OR IGNORE INTO model VALUES (?)', (model,))
-            if self.last_model() != model:
-                db.execute("DELETE FROM application_property WHERE property_name='last_connection'")
-            db.execute("""INSERT INTO application_property VALUES ('last_model', ?)
-                          ON CONFLICT(property_name) DO UPDATE SET property_value=excluded.property_value""", (model,))
-
-    def last_model(self):
-        row = self._connection.execute("SELECT property_value FROM application_property WHERE property_name='last_model'").fetchone()
+        if create:
+            self._connection.execute('INSERT INTO model(model_name) VALUES (?) ON CONFLICT DO NOTHING', (model,))
+        row = self._connection.execute('SELECT model_id FROM model WHERE model_name=?', (model,)).fetchone()
         return row[0] if row else None
 
-    def startup_connection(self):
-        """Return the initial model and its last successfully opened profile."""
-        with self._connection as db:
-            db.execute('BEGIN IMMEDIATE')
-            db.execute("INSERT INTO model SELECT 'default' WHERE NOT EXISTS (SELECT 1 FROM model)")
-            model = self.last_model()
-            if not db.execute('SELECT 1 FROM model WHERE model=?', (model,)).fetchone():
-                model, = db.execute('SELECT model FROM model ORDER BY model LIMIT 1').fetchone()
-                return model, None, None
-            row = db.execute("""SELECT connection_name, conninfo FROM model_connection
-                                WHERE model=? AND connection_name=(
-                                    SELECT property_value FROM application_property WHERE property_name='last_connection'
-                                )""", (model,)).fetchone()
-            return (model, *row) if row else (model, None, None)
+    def model_name(self, model_id):
+        row = self._connection.execute('SELECT model_name FROM model WHERE model_id=?', (model_id,)).fetchone()
+        if row is None:
+            raise ValueError('This model has been deleted.')
+        return row[0]
 
-    def connection_catalog(self):
+    def bind_model(self, name):
+        with self._connection:
+            return self.model_id(name, create=True)
+
+    def _model_key(self, model, *parts, create=False):
+        return (self.model_id(model, create=create), *self._key(*parts))
+
+    def remember_open_model(self, model):
+        with self._connection as db:
+            model_id = self.model_id(model, create=True)
+            if self._last_model_id() != model_id:
+                db.execute("DELETE FROM application_property WHERE property_name='last_connection'")
+            db.execute("""INSERT INTO application_property VALUES ('last_model', ?)
+                          ON CONFLICT(property_name) DO UPDATE SET property_value=excluded.property_value""", (model_id,))
+
+    def _last_model_id(self):
+        row = self._connection.execute("""SELECT model_id FROM model JOIN application_property
+            ON model_id=property_value WHERE property_name='last_model'""").fetchone()
+        return row[0] if row else None
+
+    def last_model(self):
+        row = self._connection.execute("""SELECT model_name FROM model JOIN application_property
+            ON model_id=property_value WHERE property_name='last_model'""").fetchone()
+        return row[0] if row else None
+
+    def _ensure_default(self):
+        self._connection.execute("""INSERT INTO model(model_name)
+            SELECT 'default' WHERE NOT EXISTS (SELECT 1 FROM model)""")
+
+    def startup_connection(self, *, with_id=False):
+        """Return the remembered model and profile, or the first available model."""
+        with self._connection as db:
+            self._ensure_default()
+            model_id = self._last_model_id()
+            if model_id is None:
+                model_id, model = db.execute(
+                    'SELECT model_id, model_name FROM model ORDER BY model_name LIMIT 1').fetchone()
+                profile = None
+            else:
+                model = self.model_name(model_id)
+                profile = db.execute("""SELECT connection_name, conninfo FROM model_connection
+                    WHERE model_id=? AND connection_name=(SELECT property_value FROM application_property
+                    WHERE property_name='last_connection')""", (model_id,)).fetchone()
+            selection = (model, *(profile or (None, None)))
+            return (model_id, *selection) if with_id else selection
+
+    def connection_catalog(self, *, with_ids=False):
         catalog = {}
-        for model, name, conninfo in self._connection.execute("""
-                SELECT model, connection_name, conninfo FROM model LEFT JOIN model_connection USING (model)
-                ORDER BY model, connection_name"""):
+        ids = {}
+        for model_id, model, name, conninfo in self._connection.execute("""
+                SELECT model_id, model_name, connection_name, conninfo
+                FROM model LEFT JOIN model_connection USING (model_id)
+                ORDER BY model_name, connection_name"""):
+            ids[model] = model_id
             profiles = catalog.setdefault(model, {})
             if name is not None:
                 profiles[name] = conninfo
-        return catalog
+        return (catalog, ids) if with_ids else catalog
 
     def create_model(self, model):
         self._key(model)
         if not model.strip():
             raise ValueError('Enter a model name.')
         with self._connection as db:
-            if not db.execute('INSERT OR IGNORE INTO model VALUES (?)', (model,)).rowcount:
+            if not db.execute('INSERT OR IGNORE INTO model(model_name) VALUES (?)', (model,)).rowcount:
                 raise ValueError('A model with this name already exists.')
 
-    def remove_model(self, model):
-        self._key(model)
+    def rename_model(self, model_id, previous, name):
+        self._key(name)
+        if not name.strip():
+            raise ValueError('Enter a model name.')
         with self._connection as db:
-            if not db.execute('DELETE FROM model WHERE model=?', (model,)).rowcount:
-                raise ValueError('This model has already been deleted.')
-            for table in _MODEL_TABLES:
-                db.execute(f'DELETE FROM {table} WHERE model=?', (model,))
-            if self.last_model() == model:
+            try:
+                changed = db.execute('UPDATE model SET model_name=? WHERE model_id=? AND model_name=?',
+                                     (name, model_id, previous))
+            except sqlite3.IntegrityError:
+                raise ValueError('A model with this name already exists.') from None
+            if not changed.rowcount:
+                raise ValueError('This model has changed or was deleted. Refresh the list.')
+
+    def remove_model(self, model):
+        with self._connection as db:
+            db.execute('BEGIN IMMEDIATE')
+            model_id = self.model_id(model)
+            if self._last_model_id() == model_id:
                 db.execute("DELETE FROM application_property WHERE property_name IN ('last_model', 'last_connection')")
-            db.execute("INSERT INTO model SELECT 'default' WHERE NOT EXISTS (SELECT 1 FROM model)")
+            if not db.execute('DELETE FROM model WHERE model_id=?', (model_id,)).rowcount:
+                raise ValueError('This model has already been deleted.')
+            self._ensure_default()
 
     def save_connection(self, model, name, conninfo, previous=None, *, remember=False):
         """Insert a profile, or replace the exact profile originally selected."""
-        self._key(model, name)
+        self._key(name)
         if not name.strip():
             raise ValueError('Enter a connection name.')
         conninfo = profile_conninfo(conninfo)
         with self._connection as db:
+            db.execute('BEGIN IMMEDIATE')
+            model = self.model_id(model)
             try:
                 if previous is None:
                     db.execute('INSERT INTO model_connection VALUES (?, ?, ?)', (model, name, conninfo))
                 else:
                     old_name, old_info = previous
                     changed = db.execute("""UPDATE model_connection SET connection_name=?, conninfo=?
-                                            WHERE model=? AND connection_name=? AND conninfo=?""",
+                                            WHERE model_id=? AND connection_name=? AND conninfo=?""",
                                          (name, conninfo, model, old_name, old_info))
                     if not changed.rowcount:
                         raise ValueError('This connection has changed or was deleted. Refresh the list.')
-                    if old_name != name and self.last_model() == model:
+                    if old_name != name and self._last_model_id() == model:
                         db.execute("""UPDATE application_property SET property_value=?
                                       WHERE property_name='last_connection' AND property_value=?""", (name, old_name))
             except sqlite3.IntegrityError:
@@ -308,14 +347,17 @@ class ApplicationStore:
                 db.executemany("""INSERT INTO application_property VALUES (?, ?)
                                   ON CONFLICT(property_name) DO UPDATE SET property_value=excluded.property_value""",
                                (('last_model', model), ('last_connection', name)))
+                return model, self.model_name(model)
 
     def remove_connection(self, model, previous):
         name, conninfo = previous
         with self._connection as db:
-            if not db.execute('DELETE FROM model_connection WHERE model=? AND connection_name=? AND conninfo=?',
+            db.execute('BEGIN IMMEDIATE')
+            model = self.model_id(model)
+            if not db.execute('DELETE FROM model_connection WHERE model_id=? AND connection_name=? AND conninfo=?',
                               (model, name, conninfo)).rowcount:
                 raise ValueError('This connection has changed or was deleted. Refresh the list.')
-            if self.last_model() == model:
+            if self._last_model_id() == model:
                 db.execute("DELETE FROM application_property WHERE property_name='last_connection' AND property_value=?",
                            (name,))
 
@@ -358,13 +400,13 @@ class ApplicationStore:
     def _column_rows(self, key):
         return self._connection.execute("""
             SELECT column_name, position FROM table_column
-            WHERE model = ? AND schema_name = ? AND table_name = ? ORDER BY position
+            WHERE model_id = ? AND schema_name = ? AND table_name = ? ORDER BY position
         """, key).fetchall()
 
     def _order_rows(self, key):
         return self._connection.execute("""
             SELECT column_name, direction, position FROM table_order
-            WHERE model = ? AND schema_name = ? AND table_name = ? ORDER BY position
+            WHERE model_id = ? AND schema_name = ? AND table_name = ? ORDER BY position
         """, key).fetchall()
 
     @staticmethod
@@ -378,25 +420,25 @@ class ApplicationStore:
             raise ValueError('Choose each column only once.')
 
     def columns(self, model: str, table: TableRef) -> tuple[StoredColumn, ...]:
-        key = self._key(model, table.schema, table.name)
-        return tuple(StoredColumn(*key, *row) for row in self._column_rows(key))
+        key = self._model_key(model, table.schema, table.name)
+        return tuple(StoredColumn(model, table.schema, table.name, *row) for row in self._column_rows(key))
 
     def replace_columns(self, model: str, table: TableRef, rows: tuple[StoredColumn, ...]) -> None:
-        key = self._key(model, table.schema, table.name)
+        key = (model, table.schema, table.name)
         rows = self._selection_rows(key, rows, StoredColumn)
         self.set_selected_columns(model, table, (row.column_name for row in rows))
 
     def order(self, model: str, table: TableRef) -> tuple[StoredOrder, ...]:
-        key = self._key(model, table.schema, table.name)
-        return tuple(StoredOrder(*key, *row) for row in self._order_rows(key))
+        key = self._model_key(model, table.schema, table.name)
+        return tuple(StoredOrder(model, table.schema, table.name, *row) for row in self._order_rows(key))
 
     def replace_order(self, model: str, table: TableRef, rows: tuple[StoredOrder, ...]) -> None:
-        key = self._key(model, table.schema, table.name)
+        key = (model, table.schema, table.name)
         rows = self._selection_rows(key, rows, StoredOrder)
         self.set_sort_order(model, table, ((row.column_name, row.direction) for row in rows))
 
     def selected_columns(self, model: str, table: TableRef) -> tuple[str, ...]:
-        return self._selected_names(self._column_rows(self._key(model, table.schema, table.name)))
+        return self._selected_names(self._column_rows(self._model_key(model, table.schema, table.name)))
 
     def _selected_names(self, rows):
         self._check_positions(rows)
@@ -407,15 +449,15 @@ class ApplicationStore:
     def set_selected_columns(self, model, table, names):
         if isinstance(names, str):
             raise ValueError('Supply a sequence of column names.')
-        key = self._key(model, table.schema, table.name)
         names = tuple(names)
         self._check_names(names)
         with self._connection:
+            key = self._model_key(model, table.schema, table.name, create=True)
             self._connection.execute("""
-                DELETE FROM table_column WHERE model = ? AND schema_name = ? AND table_name = ?
+                DELETE FROM table_column WHERE model_id = ? AND schema_name = ? AND table_name = ?
             """, key)
             self._connection.executemany("""
-                INSERT INTO table_column (model, schema_name, table_name, column_name, position)
+                INSERT INTO table_column (model_id, schema_name, table_name, column_name, position)
                 VALUES (?, ?, ?, ?, ?)
             """, ((*key, name, i) for i, name in enumerate(names)))
 
@@ -425,7 +467,7 @@ class ApplicationStore:
             raise ValueError('Sort direction must be ASC or DESC.')
 
     def sort_order(self, model: str, table: TableRef) -> tuple[tuple[str, str], ...]:
-        return self._sort_terms(self._order_rows(self._key(model, table.schema, table.name)))
+        return self._sort_terms(self._order_rows(self._model_key(model, table.schema, table.name)))
 
     def _sort_terms(self, rows):
         self._check_positions(rows)
@@ -436,34 +478,48 @@ class ApplicationStore:
     def set_sort_order(self, model, table, terms):
         if isinstance(terms, str):
             raise ValueError('Supply a sequence of sort terms.')
-        key = self._key(model, table.schema, table.name)
         terms = tuple((name, direction) for name, direction in terms)
         self._check_sort_terms(terms)
         with self._connection:
+            key = self._model_key(model, table.schema, table.name, create=True)
             self._connection.execute("""
-                DELETE FROM table_order WHERE model = ? AND schema_name = ? AND table_name = ?
+                DELETE FROM table_order WHERE model_id = ? AND schema_name = ? AND table_name = ?
             """, key)
             self._connection.executemany("""
-                INSERT INTO table_order (model, schema_name, table_name, column_name, direction, position)
+                INSERT INTO table_order (model_id, schema_name, table_name, column_name, direction, position)
                 VALUES (?, ?, ?, ?, ?, ?)
             """, ((*key, name, direction, i) for i, (name, direction) in enumerate(terms)))
 
     def model_settings(self, model):
         with self._connection:
             self._connection.execute('BEGIN')
-            return self._read_model_settings(model)
+            identifier = self.model_id(model)
+            if identifier is None:
+                return '', (), ()
+            return self._read_model_settings(identifier, self.startup_sql(identifier))
 
-    def model_overview(self, model):
+    def model_overview(self, model, *, include_row_limit=False):
         """Read settings and profile names from the same SQLite snapshot."""
         with self._connection:
             self._connection.execute('BEGIN')
-            settings = self._read_model_settings(model)
-            profiles = tuple(name for name, in self._connection.execute("""
-                SELECT connection_name FROM model_connection WHERE model=? ORDER BY connection_name
+            model = self.model_id(model)
+            properties = dict(self._connection.execute("""
+                SELECT property_name, property_value FROM model_property
+                WHERE model_id=? AND property_name IN ('start_sql', 'row_limit')
             """, (model,)))
+            settings = self._read_model_settings(model, properties.get('start_sql', ''))
+            profiles = tuple(name for name, in self._connection.execute("""
+                SELECT connection_name FROM model_connection WHERE model_id=? ORDER BY connection_name
+            """, (model,)))
+        if include_row_limit:
+            try:
+                limit = self._parse_row_limit(properties.get('row_limit'))
+            except ValueError:
+                limit = None  # The browser starts with its default if the saved value is invalid.
+            return settings, profiles, limit
         return settings, profiles
 
-    def _read_model_settings(self, model):
+    def _read_model_settings(self, model, startup):
         def grouped(sql):
             rows = self._connection.execute(sql, (model,)).fetchall()
             groups = defaultdict(list)
@@ -477,15 +533,14 @@ class ApplicationStore:
             except ValueError as exc:
                 return (), str(exc)
 
-        startup = self.startup_sql(model)
-        records = self.relationships(model)
+        records = self._relationships(model)
         columns = grouped("""SELECT schema_name, table_name, column_name, position FROM table_column
-                             WHERE model = ? ORDER BY schema_name, table_name, position""")
+                             WHERE model_id = ? ORDER BY schema_name, table_name, position""")
         order = grouped("""SELECT schema_name, table_name, column_name, direction, position FROM table_order
-                           WHERE model = ? ORDER BY schema_name, table_name, position""")
+                           WHERE model_id = ? ORDER BY schema_name, table_name, position""")
         directions = {TableRef(schema, name): value for schema, name, value in self._connection.execute("""
             SELECT schema_name, table_name, property_value FROM table_property
-            WHERE model = ? AND property_name = 'default_direction'
+            WHERE model_id = ? AND property_name = 'default_direction'
         """, (model,)).fetchall()}
         links = grouped(_SELECTION_ROWS + ' ORDER BY s.schema_name, s.table_name, s.direction')
 
@@ -502,6 +557,21 @@ class ApplicationStore:
 
     def startup_sql(self, model):
         return self.get_model(model, 'start_sql') or ''
+
+    def row_limit(self, model):
+        return self._parse_row_limit(self.get_model(model, 'row_limit'))
+
+    @staticmethod
+    def _parse_row_limit(value):
+        if value is None:
+            return None
+        limit = int(value)
+        validate_limit(limit)
+        return limit
+
+    def set_row_limit(self, model, limit):
+        validate_limit(limit)
+        self.set_model(model, 'row_limit', str(limit))
 
     def set_startup_sql(self, model, text):
         if not isinstance(text, str):
@@ -522,19 +592,19 @@ class ApplicationStore:
     def get(self, model, schema_name, table_name, property_name):
         """Return the stored text, or None when the property is absent."""
         self._text_property(property_name)
-        key = self._key(model, schema_name, table_name, property_name)
+        key = self._model_key(model, schema_name, table_name, property_name)
         row = self._connection.execute("""
             SELECT property_value FROM table_property
-            WHERE model = ? AND schema_name = ? AND table_name = ? AND property_name = ?
+            WHERE model_id = ? AND schema_name = ? AND table_name = ? AND property_name = ?
         """, key).fetchone()
         return row[0] if row is not None else None
 
     def get_all(self, model, schema_name, table_name):
         """Return text preferences only; columns and sort keys have their own APIs."""
-        key = self._key(model, schema_name, table_name)
+        key = self._model_key(model, schema_name, table_name)
         return dict(self._connection.execute("""
             SELECT property_name, property_value FROM table_property
-            WHERE model = ? AND schema_name = ? AND table_name = ?
+            WHERE model_id = ? AND schema_name = ? AND table_name = ?
                 AND property_name NOT IN ('columns', 'order_by', 'default_parent_link',
                                          'default_child_link')
             ORDER BY property_name
@@ -547,66 +617,68 @@ class ApplicationStore:
         Property-specific validation belongs to the consuming code.
         """
         self._text_property(property_name)
-        key = self._key(model, schema_name, table_name, property_name)
         if not isinstance(property_value, str):
             raise ValueError("Property values must be strings; delete a property to reset it.")
         with self._connection:
+            key = self._model_key(model, schema_name, table_name, property_name, create=True)
             self._write_table_property((*key, property_value))
 
     def _write_table_property(self, values):
         self._connection.execute("""
-            INSERT INTO table_property (model, schema_name, table_name, property_name, property_value)
+            INSERT INTO table_property (model_id, schema_name, table_name, property_name, property_value)
             VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT (model, schema_name, table_name, property_name)
+            ON CONFLICT (model_id, schema_name, table_name, property_name)
             DO UPDATE SET property_value = excluded.property_value
         """, values)
 
     def delete(self, model, schema_name, table_name, property_name):
         """Reset a property by deleting its record; absent properties are harmless."""
         self._text_property(property_name)
-        key = self._key(model, schema_name, table_name, property_name)
+        key = self._model_key(model, schema_name, table_name, property_name)
         with self._connection:
             self._connection.execute("""
                 DELETE FROM table_property
-                WHERE model = ? AND schema_name = ? AND table_name = ? AND property_name = ?
+                WHERE model_id = ? AND schema_name = ? AND table_name = ? AND property_name = ?
             """, key)
 
     def get_model(self, model, property_name):
-        key = self._key(model, property_name)
+        key = self._model_key(model, property_name)
         row = self._connection.execute("""
             SELECT property_value FROM model_property
-            WHERE model = ? AND property_name = ?
+            WHERE model_id = ? AND property_name = ?
         """, key).fetchone()
         return row[0] if row is not None else None
 
     def set_model(self, model, property_name, property_value):
-        key = self._key(model, property_name)
         if not isinstance(property_value, str):
             raise ValueError('Model property values must be strings.')
         with self._connection:
+            key = self._model_key(model, property_name, create=True)
             self._connection.execute("""
-                INSERT INTO model_property (model, property_name, property_value)
+                INSERT INTO model_property (model_id, property_name, property_value)
                 VALUES (?, ?, ?)
-                ON CONFLICT (model, property_name)
+                ON CONFLICT (model_id, property_name)
                 DO UPDATE SET property_value = excluded.property_value
             """, (*key, property_value))
 
     def delete_model(self, model, property_name):
-        key = self._key(model, property_name)
+        key = self._model_key(model, property_name)
         with self._connection:
             self._connection.execute("""
-                DELETE FROM model_property WHERE model = ? AND property_name = ?
+                DELETE FROM model_property WHERE model_id = ? AND property_name = ?
             """, key)
 
     def relationships(self, model) -> tuple[StoredRelationship, ...]:
         """Read custom declarations only, for discovery and the relationship editor."""
-        self._key(model)
+        return self._relationships(self.model_id(model))
+
+    def _relationships(self, model):
         with closing(self._connection.execute("""
             SELECT relationship_id, parent_schema, parent_table, child_schema, child_table,
                    parent_column, child_column, position
             FROM model_relationship
             LEFT JOIN model_relationship_column USING (relationship_id)
-            WHERE model = ?
+            WHERE model_id = ?
             ORDER BY relationship_id, position
         """, (model,))) as cursor:
             rows = cursor.fetchall()
@@ -628,7 +700,8 @@ class ApplicationStore:
                 validate_relationship(key)
                 items.append(StoredRelationship(identifier, key))
             except (TypeError, ValueError) as exc:
-                raise ValueError(f'Invalid stored relationship {identifier} for model {model!r}: {exc}') from None
+                name = self.model_name(model)
+                raise ValueError(f'Invalid stored relationship {identifier} for model {name!r}: {exc}') from None
         return tuple(items)
 
     @staticmethod
@@ -639,7 +712,7 @@ class ApplicationStore:
     def default_relationships(self, model, owner: TableRef) -> tuple[NavigationDefault, ...]:
         rows = self._connection.execute(
             _SELECTION_ROWS + ' AND s.schema_name = ? AND s.table_name = ? ORDER BY s.direction',
-            self._key(model, owner.schema, owner.name)).fetchall()
+            self._model_key(model, owner.schema, owner.name)).fetchall()
         return self._saved_links(row[2:] for row in rows)
 
     @staticmethod
@@ -649,7 +722,6 @@ class ApplicationStore:
                      for direction, kind, identifier, name, schema, table in rows)
 
     def save_navigation_default(self, model, owner: TableRef, selection: NavigationDefault):
-        key = self._key(model, owner.schema, owner.name)
         child = selection.child_table
         kind, _, value = selection.relationship_name.partition(':')
         identifier = None
@@ -657,12 +729,13 @@ class ApplicationStore:
         declaring = None
         with self._connection:
             self._connection.execute('BEGIN IMMEDIATE')
+            key = self._model_key(model, owner.schema, owner.name, create=True)
             if kind == 'custom':
                 row = self._connection.execute("""
                     SELECT relationship_id, parent_schema, parent_table, child_schema, child_table
                     FROM model_relationship
-                    WHERE model = ? AND relationship_id = ?
-                """, (model, value)).fetchone()
+                    WHERE model_id = ? AND relationship_id = ?
+                """, (key[0], value)).fetchone()
                 owner_key = (owner.schema, owner.name)
                 if (row is None
                         or (child is None and row[3:] != owner_key)
@@ -674,10 +747,10 @@ class ApplicationStore:
                 declaring = child
             self._connection.execute("""
                 INSERT INTO table_relationship_selection
-                    (model, schema_name, table_name, direction, relationship_type, relationship_id,
+                    (model_id, schema_name, table_name, direction, relationship_type, relationship_id,
                      constraint_name, declaring_schema, declaring_table)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (model, schema_name, table_name, direction) DO UPDATE SET
+                ON CONFLICT (model_id, schema_name, table_name, direction) DO UPDATE SET
                     relationship_type = excluded.relationship_type, relationship_id = excluded.relationship_id,
                     constraint_name = excluded.constraint_name, declaring_schema = excluded.declaring_schema,
                     declaring_table = excluded.declaring_table
@@ -687,11 +760,11 @@ class ApplicationStore:
 
     def save_relationship(self, model: str, record: StoredRelationship) -> StoredRelationship:
         """Save a custom declaration and return its assigned ID."""
-        self._key(model)
         validate_relationship(record.relationship)
         with self._connection:
             # Serialize identity checks and the complete mutation across workers.
             self._connection.execute('BEGIN IMMEDIATE')
+            model = self.model_id(model, create=True)
             record = replace(record, relationship=replace(record.relationship, origin='user_defined', name=None, relationship_id=None))
             records = self.relationships(model)
             previous = next((item.relationship for item in records if item.id == record.id), None)
@@ -705,14 +778,14 @@ class ApplicationStore:
             endpoints = (key.parent_table.schema, key.parent_table.name, key.child_table.schema, key.child_table.name)
             if record.id is None:
                 cursor = self._connection.execute("""
-                    INSERT INTO model_relationship (parent_schema, parent_table, child_schema, child_table, model)
+                    INSERT INTO model_relationship (parent_schema, parent_table, child_schema, child_table, model_id)
                     VALUES (?, ?, ?, ?, ?)
                 """, (*endpoints, model))
                 record = replace(record, id=cursor.lastrowid)
             else:
                 self._connection.execute("""
                     UPDATE model_relationship SET parent_schema = ?, parent_table = ?, child_schema = ?, child_table = ?
-                    WHERE model = ? AND relationship_id = ?
+                    WHERE model_id = ? AND relationship_id = ?
                 """, (*endpoints, model, record.id))
                 for direction, old_owner, new_owner in (
                     ('parent', previous.child_table, key.child_table),
@@ -721,7 +794,7 @@ class ApplicationStore:
                     if old_owner != new_owner:
                         self._connection.execute("""
                             DELETE FROM table_relationship_selection
-                            WHERE model = ? AND relationship_id = ? AND direction = ?
+                            WHERE model_id = ? AND relationship_id = ? AND direction = ?
                         """, (model, record.id, direction))
                 self._connection.execute('DELETE FROM model_relationship_column WHERE relationship_id = ?', (record.id,))
             pairs = zip(key.parent_key, key.child_key, strict=True)
@@ -732,8 +805,8 @@ class ApplicationStore:
             return record
 
     def delete_relationship(self, model, identifier):
-        self._key(model)
+        model = self.model_id(model)
         self._relationship_id(identifier)
         with self._connection:
-            self._connection.execute("DELETE FROM model_relationship WHERE model = ? AND relationship_id = ?",
+            self._connection.execute("DELETE FROM model_relationship WHERE model_id = ? AND relationship_id = ?",
                                      (model, identifier))

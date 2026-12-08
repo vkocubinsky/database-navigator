@@ -24,7 +24,7 @@ validity predicates for focus, editor revisions and the lifetime of a dialog.
 from .navigation import Navigation
 from .query import Query, validate_limit
 from .relationships import default_link_index
-from .ui_state import BrowsingState, Visit, NavigationDefaults
+from .ui_state import BrowsingState, Visit, NavigationDefaults, DEFAULT_LIMIT
 from .worker import PendingTasks
 
 
@@ -165,7 +165,12 @@ class NavigationController:
         self.queue_ordered(self.navigation.model_settings, (), completed, failed, current)
 
     def load_model_overview(self, *, completed, failed, current):
-        self.queue_ordered(self.navigation.model_overview, (), completed, failed, current)
+        def loaded(result):
+            settings, profiles, limit = result
+            completed((settings, profiles, DEFAULT_LIMIT if limit is None else limit))
+
+        self.queue_ordered(lambda: self.navigation.model_overview(include_row_limit=True),
+                           (), loaded, failed, current)
 
     def load_model_links(self, table, *, completed, failed, current):
         self.submit(self.navigation.navigation_links, (table,), completed, failed, current)
@@ -173,11 +178,36 @@ class NavigationController:
     def load_startup_sql(self, *, completed, failed):
         self.queue_ordered(self.navigation.open_model, (), completed, failed)
 
+    def load_row_limit(self, **callbacks):
+        self.submit(self.navigation.row_limit, (), **callbacks)
+
+    def save_row_limit(self, limit, **callbacks):
+        return self.submit(self.navigation.save_row_limit, (limit,), **callbacks)
+
     def connection_catalog(self, **callbacks):
-        self.queue_ordered(self.navigation.connection_catalog, (), **callbacks)
+        self.queue_ordered(self.navigation.dialog_catalog, (), **callbacks)
+
+    def update_model_name(self, name):
+        nav = self.navigation
+        previous = nav.model
+        nav.model = name
+        if nav.profile_name is not None:
+            nav.label = f'{name} / {nav.profile_name}'
+        elif nav.label == f'{previous} (profile deleted)':
+            nav.label = f'{name} (profile deleted)'
+        return nav.label
+
+    def update_profile_name(self, name):
+        nav = self.navigation
+        nav.profile_name = name
+        nav.label = f'{nav.model} / {name}' if name is not None else f'{nav.model} (profile deleted)'
+        return nav.label
 
     def create_model(self, name, **callbacks):
         self.submit(self.navigation.create_model, (name,), **callbacks)
+
+    def rename_model(self, model_id, previous, name, **callbacks):
+        self.submit(self.navigation.rename_model, (model_id, previous, name), **callbacks)
 
     def remove_model(self, name, **callbacks):
         self.submit(self.navigation.remove_model, (name,), **callbacks)
@@ -189,7 +219,7 @@ class NavigationController:
         self.submit(self.navigation.remove_connection, (model, previous), **callbacks)
 
     def startup_connection(self, **callbacks):
-        self.submit(self.navigation.startup_connection, (), **callbacks)
+        self.submit(lambda: self.navigation.startup_connection(with_id=True), (), **callbacks)
 
     def connect_profile(self, model, name, text, previous, password=None, **callbacks):
         self.submit(self.navigation.connect_profile, (model, name, text, previous, password), **callbacks)

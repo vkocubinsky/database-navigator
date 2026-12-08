@@ -18,10 +18,14 @@
 """Inspect saved model settings independently of the current browser visit."""
 
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font, ttk
 
 from .ui_sql_syntax import SqlEditor
 from .ui_table import add_scrollbars, show_relationship_rows
+
+
+_TABLE_SETTING_LABELS = ('Selected columns (display order)', 'Row sort order', 'Default direction',
+                         'Parent relationship', 'Child relationship')
 
 
 class ModelDialog(tk.Toplevel):
@@ -49,33 +53,38 @@ class ModelDialog(tk.Toplevel):
         self.tabs.add(model_tab, text='Model settings')
         self.tabs.add(table_tab, text='Table settings')
 
-        model_tab.columnconfigure(0, weight=1)
-        model_tab.rowconfigure((1, 3, 5), weight=1, uniform='sections')
-        ttk.Label(model_tab, text='Startup SQL (last successful Send)').grid(row=0, column=0, sticky='w')
-        self.startup = self.text_area(model_tab, row=1, widget_type=SqlEditor, font=sql_font)
+        model_tab.columnconfigure(1, weight=1)
+        model_tab.rowconfigure((0, 2, 4), weight=1, uniform='sections')
+        for row, label in ((0, 'Startup SQL'), (1, 'Default row limit'),
+                           (2, 'Custom relationships'), (4, 'Connections')):
+            ttk.Label(model_tab, text=label).grid(row=row, column=0, sticky='nw', padx=(0, 12))
+        self.startup = self.text_area(model_tab, row=0, column=1, widget_type=SqlEditor, font=sql_font)
+        self.startup.master.grid_configure(pady=(0, 8))
+        self.row_limit_label = ttk.Label(model_tab)
+        self.row_limit_label.grid(row=1, column=1, sticky='nw', pady=(0, 8))
 
-        header = ttk.Frame(model_tab)
-        header.grid(row=2, column=0, sticky='ew', pady=(6, 0))
-        self.relationship_heading = ttk.Label(header, text='Custom relationships')
-        self.relationship_heading.pack(side='left')
-        self.relationships_button = ttk.Button(header, text='Manage relationships…', command=lambda: manage(self.selected_relationship()))
+        relationship_actions = ttk.Frame(model_tab)
+        relationship_actions.grid(row=3, column=1, sticky='ew', pady=(2, 8))
+        self.relationship_empty = ttk.Label(relationship_actions)
+        self.relationship_empty.pack(side='left')
+        self.relationships_button = ttk.Button(relationship_actions, text='Manage relationships…', command=lambda: manage(self.selected_relationship()))
         self.relationships_button.pack(side='right')
         frame = ttk.Frame(model_tab)
-        frame.grid(row=3, column=0, sticky='nsew')
+        frame.grid(row=2, column=1, sticky='nsew')
         self.mappings = ttk.Treeview(frame, columns=('relationship',), show='headings',
                                      selectmode='browse', height=2)
         self.mappings.heading('relationship', text='Relationship', anchor='w')
         add_scrollbars(frame, self.mappings)
 
         connections = ttk.Frame(model_tab)
-        connections.grid(row=4, column=0, sticky='ew', pady=(6, 0))
-        self.connection_heading = ttk.Label(connections, text='Connections')
-        self.connection_heading.pack(side='left')
+        connections.grid(row=5, column=1, sticky='ew', pady=(2, 0))
+        self.connection_empty = ttk.Label(connections)
+        self.connection_empty.pack(side='left')
         self.connect_button = ttk.Button(connections, text='Connect…',
                                          command=lambda: open_connections(self.selected_profile()))
         self.connect_button.pack(side='right')
         frame = ttk.Frame(model_tab)
-        frame.grid(row=5, column=0, sticky='nsew')
+        frame.grid(row=4, column=1, sticky='nsew')
         self.profiles = tk.Listbox(frame, exportselection=False, width=1, height=2)
         add_scrollbars(frame, self.profiles)
 
@@ -89,16 +98,17 @@ class ModelDialog(tk.Toplevel):
         frame.grid(row=1, column=0, sticky='nsew', padx=(0, 8))
         self.items = tk.Listbox(frame, exportselection=False, width=1, height=1)
         add_scrollbars(frame, self.items)
-        self.details = self.text_area(table_tab, row=1, column=1)
+        detail_font = font.nametofont('TkDefaultFont', root=self)
+        value_offset = max(detail_font.measure(label) for label in _TABLE_SETTING_LABELS) + 12
+        self.details = self.text_area(table_tab, row=1, column=1, font=detail_font, tabs=(value_offset,),
+                                      tabstyle='wordprocessor', padx=6, pady=6, spacing3=8)
         self.items.bind('<<ListboxSelect>>', self.show)
         self.tabs.bind('<<NotebookTabChanged>>', self.load_selected_links)
-        actions = ttk.Frame(table_tab)
-        actions.grid(row=2, column=1, sticky='w', pady=(6, 0))
         self.edit_buttons = []
         for label, name in (('Choose columns…', 'columns'), ('Set sort order…', 'order_by')):
-            button = ttk.Button(actions, text=label, state='disabled',
+            button = ttk.Button(self.details, text=label,
                                 command=lambda n=name: edit(self, self.selected_table(), n))
-            button.pack(side='left')
+            self.bind_detail_scrolling(button)
             self.edit_buttons.append(button)
         footer = ttk.Frame(body)
         footer.pack(fill='x', pady=(8, 0))
@@ -121,6 +131,39 @@ class ModelDialog(tk.Toplevel):
         widget.delete('1.0', 'end')
         widget.insert('1.0', text)
         widget.configure(state='disabled')
+
+    def bind_detail_scrolling(self, button):
+        # Embedded buttons receive the gesture. Let Text handle its native axes and modifiers.
+        def forward(event, sequence):
+            options = {'state': event.state}
+            if 'Wheel' in sequence or 'Scroll' in sequence:
+                options['delta'] = event.delta
+            self.details.event_generate(sequence, **options)
+            return 'break'
+
+        for sequence in self.details.bind_class('Text'):
+            if ('MouseWheel' in sequence or 'TouchpadScroll' in sequence
+                    or 'Button-4' in sequence or 'Button-5' in sequence):
+                button.bind(sequence, lambda event, seq=sequence: forward(event, seq))
+
+    def display_table_values(self, values):
+        details = self.details
+        details.configure(state='normal')
+        # Detach the buttons before deleting their lines so Tk keeps the widgets alive.
+        for window in details.window_names():
+            details.window_configure(window, window='')
+        details.delete('1.0', 'end')
+        if values:
+            for i, (label, value) in enumerate(zip(_TABLE_SETTING_LABELS, values, strict=True)):
+                if i:
+                    details.insert('end', '\n')
+                details.insert('end', f'{label}\t{value}')
+                if i < len(self.edit_buttons):
+                    details.insert('end', '\n\t')
+                    details.window_create('end', window=self.edit_buttons[i])
+        else:
+            details.insert('end', 'Select a table.' if self.tables else 'No tables with saved settings.')
+        details.configure(state='disabled')
 
     def destroy(self):
         super().destroy()
@@ -152,7 +195,7 @@ class ModelDialog(tk.Toplevel):
             if name == selected:
                 self.profiles.selection_set(i)
                 self.profiles.see(i)
-        self.connection_heading.configure(text='Connections' if names else 'No saved connections')
+        self.connection_empty.configure(text='' if names else 'No saved connections')
 
     def selected_relationship(self):
         selected = self.mappings.selection()
@@ -167,11 +210,12 @@ class ModelDialog(tk.Toplevel):
             self.mappings.selection_set(str(selected))
             self.mappings.focus(str(selected))
             self.mappings.see(str(selected))
-        self.relationship_heading.configure(text='Custom relationships' if records else 'No custom relationships')
+        self.relationship_empty.configure(text='' if records else 'No custom relationships')
 
     def loaded(self, result):
         previous = self.selected_table()
-        (sql, self.tables, records), profiles = result
+        (sql, self.tables, records), profiles, limit = result
+        self.row_limit_label.configure(text=str(limit))
         self.show_profiles(profiles)
         self.database_links = {}
         self.show_relationships(records)
@@ -230,14 +274,15 @@ class ModelDialog(tk.Toplevel):
                 else:
                     name = self.relationships[saved.relationship_name]
                 links[saved.direction] = name
-            text = '\n\n'.join((
-                'Selected columns (display order)\n' + (setting.columns_error or ', '.join(setting.columns) or 'All columns'),
-                'Row sort order\n' + (setting.order_error or ', '.join(f'{n} {d}' for n, d in setting.order) or 'No sort order'),
-                'Default direction\n' + (setting.direction or 'Automatic').title(),
-                'Parent relationship\n' + links.get('parent', 'No saved selection'),
-                'Child relationship\n' + links.get('child', 'No saved selection')))
+            values = (
+                setting.columns_error or ', '.join(setting.columns) or 'All columns',
+                setting.order_error or ', '.join(f'{n} {d}' for n, d in setting.order) or 'No sort order',
+                (setting.direction or 'Automatic').title(),
+                links.get('parent', 'No saved selection'),
+                links.get('child', 'No saved selection'),
+            )
         else:
             self.heading.configure(text='Table settings')
-            text = 'Select a table.' if self.tables else 'No tables with saved settings.'
-        self.set_text(self.details, text)
+            values = ()
+        self.display_table_values(values)
         self.load_selected_links()

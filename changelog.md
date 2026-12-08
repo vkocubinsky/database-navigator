@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.12.0
+
+- In **Connect…**, use **Rename…** to change a model’s name. Its connections,
+  saved SQL, table settings, and relationships stay together. To rename a
+  connection, select it, choose **Rename…**, edit the name, and click **Save connection**.
+- **Settings compatibility.** This release uses permanent model IDs. Files
+  created by 0.11.0 or earlier require conversion to open in this version.
+  To keep an older file and start fresh, launch with `--data` pointing to a new
+  directory. The former relationship migration script has been retired.
+- Desktop startup now accepts `--data DIRECTORY` in place of
+  `--application-database FILE`. Navigator creates the folder and uses
+  `database-navigator.sqlite` inside it. Use `--data .` for a compatible
+  project-local database. See [Data directory](README.md#data-directory) for
+  the macOS, Linux, and Windows defaults.
+- Use `--choose-connection` to open **Connect…** on this launch with the last
+  model and profile selected. Closing the dialog preserves the remembered
+  profile. A successful **Connect** sets the profile for the next ordinary launch.
+- A persistent status bar shows the connected database and active model, even
+  while progress or error messages are visible.
+- Navigator remembers the row limit for each model across connections and
+  restarts. The arrows step by 10, and the field accepts 1 through 10,000.
+  **Back** and **Forward** restore each visit’s limit.
+- **Model…** shows the model’s default row limit beside its startup SQL.
+  Both settings tabs display labels alongside their values, with the relevant
+  edit buttons directly below the values they change.
+
 ## 0.11.0
 
 ### Connections and startup

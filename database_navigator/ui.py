@@ -23,9 +23,10 @@ from tkinter import font, ttk
 
 from . import __version__
 from .ui_table import DataTable, show_relationship_rows
-from .ui_state import BrowsingState
+from .ui_state import BrowsingState, DEFAULT_LIMIT
 from .controller import NavigationController
-from .navigation import DEFAULT_DATABASE, Navigation, validate_application_database
+from .app_paths import application_database_path
+from .navigation import Navigation
 from .query import validate_limit
 from .ui_connect_dialog import ConnectDialog
 from .ui_model_dialog import ModelDialog
@@ -39,9 +40,6 @@ from .ui_sql_syntax import SqlEditor
 
 
 __all__ = ["Navigator", "main"]
-
-
-DEFAULT_LIMIT = 50
 
 
 class RelatedContent(ttk.Frame):
@@ -105,6 +103,7 @@ class Navigator(ttk.Frame):
                                                before_metadata_reset=self.capture_visit,
                                                metadata_reset=self.show_reset_metadata)
         self.connected = connected
+        self.database_name = navigation.database_name
         self.profile_name = navigation.profile_name
         self.model = navigation.model
         self.connect_dialog = None
@@ -160,13 +159,21 @@ class Navigator(ttk.Frame):
         self.help_button = ttk.Button(tool_controls, text='Help', command=self.show_help)
         self.help_button.pack(side='left')
         self.limit = tk.StringVar(value=str(DEFAULT_LIMIT))
-        self.limit_box = ttk.Spinbox(tool_controls, from_=1, to=10000, width=6,
+        self._limit_revision = self._saved_limit_revision = 0
+        self._limit_save = None
+        self.limit.trace_add('write', self.limit_edited)
+        self.limit_box = ttk.Spinbox(tool_controls, from_=1, to=10000, increment=10, width=6,
                                      textvariable=self.limit, command=self.change_limit)
         self.limit_box.pack(side="right", padx=8)
         self.limit_box.bind("<Return>", self.change_limit)
         self.limit_box.bind("<FocusOut>", self.change_limit)
         ttk.Label(tool_controls, text="Row limit (each table)").pack(side="right")
         _wrap_control_groups(toolbar, browsing_controls, tool_controls, align='w')
+        self.connection_bar = ttk.Label(
+            self, text=f"Database: {navigation.database_name or 'Unknown'}    |    Model: {self.model or 'None'}",
+            anchor='w', padding=(0, 3))
+        self.connection_bar.pack(side='bottom', fill='x')
+        ttk.Separator(self).pack(side='bottom', fill='x', pady=(4, 0))
         self.status = tk.StringVar(value=self._stage)
         message = ttk.Label(self, textvariable=self.status, anchor='w', justify='left', width=1)
         message.pack(side='bottom', fill='x', pady=(6, 0))
@@ -326,6 +333,9 @@ class Navigator(ttk.Frame):
         if self.model:
             self._set_stage(f'Loading startup SQL for {self.model}…')
             self.controller.load_startup_sql(completed=self.startup_sql_ready, failed=self.startup_sql_failed)
+            self.controller.load_row_limit(completed=self.display_limit,
+                                           failed=lambda exc: self._set_stage(f'Could not load row limit: {exc}'),
+                                           current=lambda: self._limit_revision == 0)
         self.editor.focus_set()
 
     def show_diagram(self):
@@ -584,6 +594,49 @@ class Navigator(ttk.Frame):
         validate_limit(limit)
         return limit
 
+    def limit_edited(self, *_):
+        self._limit_revision += 1
+
+    def display_limit(self, limit):
+        if limit is not None:
+            self.limit.set(str(limit))
+            self._saved_limit_revision = self._limit_revision
+
+    def save_edited_limit(self, limit):
+        revision = self._limit_revision
+        if self.model is None or revision == self._saved_limit_revision:
+            return
+        self._saved_limit_revision = revision
+
+        def failed(exc):
+            if self._limit_save is not save:
+                return
+            if self._limit_revision == revision:
+                self._saved_limit_revision = -1
+            self._set_stage(f'Could not save row limit: {exc}')
+
+        def saved(_):
+            if self._limit_save is save:
+                self.refresh_model()
+
+        save = self.controller.save_row_limit(limit, completed=saved, failed=failed)
+        self._limit_save = save
+
+    def finish_limit_edit(self, then):
+        """Finish a valid edit before this browser's SQLite worker shuts down."""
+        try:
+            self.save_edited_limit(self.row_limit())
+        except ValueError:
+            pass
+
+        def finish():
+            if self._limit_save is not None and not self._limit_save.done():
+                self.after(20, finish)
+            else:
+                then()
+
+        finish()
+
     def show_generated_sql(self, query=None):
         text = query.text if query is not None else ''
         self.generated_sql.configure(state='normal')
@@ -617,6 +670,7 @@ class Navigator(ttk.Frame):
         selected = self.results.selected_index()
         try:
             limit = self.row_limit()
+            self.save_edited_limit(limit)
         except ValueError:
             limit = None
         self.controller.capture_visit(
@@ -767,14 +821,26 @@ class Navigator(ttk.Frame):
                 self.connect_dialog.select_profile(self.model, profile or self.profile_name)
             return
         self.connect_dialog = ConnectDialog(self, self.model, self.controller, profile=profile or self.profile_name,
-                                            connected=self.connected, profile_changed=self.profile_changed)
+                                            connected=self.connected, profile_changed=self.profile_changed,
+                                            model_changed=self.model_changed)
+
+    def model_changed(self, name):
+        self.model = name
+        database = self.database_name or 'Unknown'
+        self.connection_bar.configure(text=f'Database: {database}    |    Model: {name}')
+        label = self.controller.update_model_name(name)
+        self.winfo_toplevel().title(f'Database Navigator {__version__} — {label} (read-only)')
+        if self.model_dialog is not None and self.model_dialog.winfo_exists():
+            self.model_dialog.title(f'Model settings — {name}')
+        if self.relationship_dialog is not None and self.relationship_dialog.winfo_exists():
+            self.relationship_dialog.title(f'Custom relationships — {name}')
 
     def profile_changed(self, model, previous, name):
         if model != self.model:
             return
         if previous is not None and previous == self.profile_name:
             self.profile_name = name
-            label = f'{model} / {name}' if name is not None else f'{model} (profile deleted)'
+            label = self.controller.update_profile_name(name)
             self.winfo_toplevel().title(f'Database Navigator {__version__} — {label} (read-only)')
 
         self.refresh_model()
@@ -889,7 +955,7 @@ class Navigator(ttk.Frame):
         self._relationship_error = None
         self._startup_save_error = None
         self.results.show((), [])
-        self.limit.set(str(visit.limit))
+        self.display_limit(visit.limit)
         self.history_buttons()
         table = self.controller.current_table
         self.editor_modified()
@@ -946,7 +1012,7 @@ class Navigator(ttk.Frame):
 
     def change_limit(self, event=None):
         try:
-            self.row_limit()
+            self.save_edited_limit(self.row_limit())
         except ValueError as exc:
             self._set_stage(str(exc))
             return
@@ -1102,11 +1168,13 @@ class Navigator(ttk.Frame):
 class Desktop:
     """Own one browser session at a time and hand off a verified pool on switch."""
 
-    def __init__(self, root, path):
+    def __init__(self, root, path, *, choose_connection=False):
         self.root = root
+        self.choose_connection = choose_connection
         self.session = Navigation(None, application_database=path)
         self.browser = None
         self.dialog = None
+        root.protocol('WM_DELETE_WINDOW', lambda: self.finish_browser(root.destroy))
         root.title(f'Database Navigator {__version__}')
         self.message = ttk.Label(root, text='Loading saved connections…', padding=24)
         self.message.pack()
@@ -1121,12 +1189,12 @@ class Desktop:
         self.root.after(40, self.poll_startup)
 
     def restore(self, selection):
-        model, name, conninfo = selection
-        if name is None:
-            self.choose(model, None)
+        model_id, model, name, conninfo = selection
+        if self.choose_connection or name is None:
+            self.choose(model, name)
             return
         self.message.configure(text=f'Connecting to {model} / {name}…')
-        self.controller.connect_profile(model, name, conninfo, (name, conninfo),
+        self.controller.connect_profile(model_id, name, conninfo, (name, conninfo),
                                         completed=lambda _: self.connected(),
                                         failed=lambda exc: self.choose(model, name, exc))
 
@@ -1137,7 +1205,13 @@ class Desktop:
 
     def connected(self):
         # Finish the current UI callback before destroying its widgets and timer.
-        self.root.after_idle(self.replace_browser)
+        self.root.after_idle(lambda: self.finish_browser(self.replace_browser))
+
+    def finish_browser(self, then):
+        if self.browser is None:
+            then()
+        else:
+            self.browser.finish_limit_edit(then)
 
     def replace_browser(self):
         if self.browser is None:
@@ -1167,18 +1241,20 @@ class Desktop:
 def main():
     parser = argparse.ArgumentParser(description="Read-only PostgreSQL Database Navigator")
     parser.add_argument("--version", action="version", version=f"Database Navigator {__version__}")
-    parser.add_argument('--application-database', default=DEFAULT_DATABASE,
-                        help='Local SQLite preferences file (default: database-navigator.sqlite)')
+    parser.add_argument('--data', metavar='DIRECTORY',
+                        help='Folder for database-navigator.sqlite (created if missing).')
+    parser.add_argument('--choose-connection', action='store_true',
+                        help='Open the connection dialog before connecting on this launch.')
     # Avoid echoing retired positional connection strings, which can contain credentials.
     args, unknown = parser.parse_known_args()
     if unknown:
         parser.error('Unknown startup argument. Choose a PostgreSQL connection in the Connect dialog.')
     try:
-        path = validate_application_database(args.application_database)
-    except ValueError as exc:
+        path = application_database_path(args.data)
+    except (OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"Error: {exc}\n")
     root = tk.Tk()
-    desktop = Desktop(root, path)
+    desktop = Desktop(root, path, choose_connection=args.choose_connection)
     try:
         root.mainloop()
     finally:

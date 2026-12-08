@@ -69,7 +69,8 @@ There is no need to activate the environment: both launchers use `.venv` directl
 ## Launch
 
 Run `./launch.sh` on macOS or Linux, or `launch.bat` in Windows Command Prompt.
-On first launch, **Connect…** opens. A new settings database starts with a
+To reuse profiles saved in the project directory, add `--data .`. See [Data directory](#data-directory).
+On first launch with an empty data directory, **Connect…** opens. A new settings database starts with a
 model named `default`. You can also pick an existing model or create your own.
 
 1. Enter a connection name, host, port, database, and user. Leave optional
@@ -93,25 +94,54 @@ When upgrading from a command that supplied a connection and model, open
 Navigator without those arguments and choose the corresponding model and profile.
 Enter the connection details once if you previously kept them only in a launcher.
 
-### Options and file locations
+### Choose a connection at startup
 
-```sh
-./launch.sh --help
-./launch.sh --application-database /absolute/path/preferences.sqlite
-```
+Navigator normally reconnects to the last successfully used profile. To choose
+a connection first, run `./launch.sh --choose-connection` on macOS or Linux,
+or `launch.bat --choose-connection` on Windows. **Connect…** opens with the
+remembered model and profile selected. Closing the dialog preserves that choice.
+A successful **Connect** remembers the selected profile for the next ordinary
+launch. Combine the flag with `--data .` to choose from project-local profiles.
 
-The launcher forwards all arguments to the app and runs from the cloned project
-directory, even when invoked from elsewhere. Relative paths are resolved there.
-By default, model preferences are stored in `database-navigator.sqlite` in that
-directory. This file must be separate from the database being browsed. Keep it
-private: it can contain saved SQL and database relationship details.
-If Navigator reports an old relationship schema, use `--application-database`
-with a new file path to start with fresh preferences.
+### Data directory
 
-To upgrade saved relationship selections from either previous format,
-close Navigator and run `python migration.py` from the directory containing
-the script and the default settings file. For a different file, pass its path
-as the argument. New settings files use the current format automatically.
+Navigator saves connection profiles, model preferences, and custom relationships
+in `database-navigator.sqlite`. It creates the selected directory, including
+missing parent folders, and opens or creates the database there.
+
+| Platform | Default directory |
+| --- | --- |
+| macOS | `~/.config/database-navigator` |
+| Linux | `~/.config/database-navigator`, or `$XDG_CONFIG_HOME/database-navigator` when `XDG_CONFIG_HOME` is an absolute path |
+| Windows | `%LOCALAPPDATA%\database-navigator`, falling back to `%USERPROFILE%\AppData\Local\database-navigator` |
+
+Pass a folder to `--data DIRECTORY` to override the default. The filename is
+always `database-navigator.sqlite`. Both launchers resolve relative folders
+from the directory containing the launcher.
+
+| To open | macOS or Linux | Windows Command Prompt |
+| --- | --- | --- |
+| The per-user database | `./launch.sh` | `launch.bat` |
+| The existing database in the project directory | `./launch.sh --data .` | `launch.bat --data .` |
+| A separate database in a folder named `demo settings` | `./launch.sh --data "demo settings"` | `launch.bat --data "demo settings"` |
+
+**Upgrading from `--application-database FILE`.** This release requires a
+settings file with stable model IDs. Files from 0.11.0 and earlier require
+conversion. To keep an older file and start fresh, choose a separate folder
+with `--data`. If your compatible settings file is already named
+`database-navigator.sqlite`, pass its parent directory to `--data` on each
+launch. If it has a custom filename, close Navigator and place the file in its
+own folder under the name `database-navigator.sqlite`, then pass that folder
+to `--data`. Starting with an empty folder gives you a fresh `default` model.
+
+For the full list of startup options, run `./launch.sh --help` or `launch.bat --help`.
+
+Keep the settings database private. It can contain saved SQL and relationship details.
+
+In **Connect…**, select a model and choose **Rename…** to change its name.
+Its connections, saved SQL, table preferences, and relationships follow the new name.
+To rename a saved connection, select it, choose **Rename…**, edit the name, and
+click **Save connection**. Both operations work offline.
 
 ## Browse data
 
@@ -131,13 +161,17 @@ Free SQL remembers the last query you ran successfully with **Send** or its
 keyboard shortcuts. The next time you open the same model, the editor displays
 that SQL and waits for you to run it.
 
+The row limit starts at 50 per result. Use the arrows to step by 10 or type
+any whole number from 1 to 10,000. Navigator remembers the limit for each
+model across connections and restarts.
+
 Select a master row and a relationship to see related rows. **Parent** follows the row’s foreign key. **Child** shows rows that refer to it.
 New visits use the saved direction for the table. Without one, they show **Child**
 if the table has child relationships and **Parent** otherwise. **Open table** and **Open row** move
 related data into the master view; **Back** and **Forward** navigate history.
 
 - Composite foreign keys and relationships across PostgreSQL schemas are supported.
-- **Model…** shows saved startup SQL, custom relationships, and connection profiles.
+- **Model…** shows the model’s default row limit, saved startup SQL, custom relationships, and connection profiles.
   The current profile is marked **Current**. Select a profile and click **Connect…**
   to review it before switching. **Manage relationships…** opens the relationship editor.
 - **View diagram** shows the current table's direct relationships.

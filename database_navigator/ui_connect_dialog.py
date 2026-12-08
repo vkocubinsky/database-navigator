@@ -28,7 +28,7 @@ __all__ = ["ConnectDialog"]
 
 class ConnectDialog(tk.Toplevel):
     def __init__(self, parent, active_model, controller, *, profile=None, connected=None,
-                 initial_model=None, error=None, close=None, profile_changed=None):
+                 initial_model=None, error=None, close=None, profile_changed=None, model_changed=None):
         super().__init__(parent)
         self.title('Connect…')
         self.transient(parent.winfo_toplevel())
@@ -39,6 +39,8 @@ class ConnectDialog(tk.Toplevel):
         self.catalog = {}
         self.busy = False
         self.connected = connected
+        self.model_changed = model_changed
+        self.model_ids = {}
         self.profile_changed = profile_changed
         self.close_action = close or self.destroy
         self.connecting = False
@@ -56,8 +58,10 @@ class ConnectDialog(tk.Toplevel):
         self.models = self.name_list(models, self.show_model)
         self.profiles = self.name_list(profiles, self.show_profile)
         self.add_model = self.button(models, 'New model…', self.create_model)
-        self.delete_model = self.button(models, 'Delete model…', self.remove_model)
+        self.rename = self.button(models, 'Rename…', self.rename_model)
+        self.delete_model = self.button(models, 'Delete…', self.remove_model)
         self.add_profile = self.button(profiles, 'New connection', self.new_profile)
+        self.rename_profile = self.button(profiles, 'Rename…', self.edit_profile_name)
         self.delete_profile = self.button(profiles, 'Delete…', self.remove_profile)
 
         editor = ttk.Frame(body)
@@ -182,8 +186,8 @@ class ConnectDialog(tk.Toplevel):
     def update_controls(self):
         model = self.selection(self.models)
         profile = self.selection(self.profiles)
-        for widget, enabled in ((self.add_model, True), (self.delete_model, model and model != self.active_model),
-                                (self.add_profile, model), (self.delete_profile, profile),
+        for widget, enabled in ((self.add_model, True), (self.rename, model), (self.delete_model, model and model != self.active_model),
+                                (self.add_profile, model), (self.rename_profile, profile), (self.delete_profile, profile),
                                 (self.save, model), (self.connect, model and self.connected), (self.test, model), (self.refresh, True),
                                 (self.name, model), (self.password, model), (self.toggle, model), (self.conninfo, model),
                                 *((entry, model) for entry in self.fields.values())):
@@ -221,9 +225,19 @@ class ConnectDialog(tk.Toplevel):
         if model == self.selection(self.models) and profile is None:
             profile = self.selection(self.profiles)
 
-        def loaded(catalog):
+        selected_id = self.model_ids.get(model)
+
+        def loaded(result):
+            catalog, self.model_ids, active_id = result
             self.catalog = catalog
             selected = model if model in catalog else next(iter(catalog), None)
+            for name, identifier in self.model_ids.items():
+                if identifier == selected_id:
+                    selected = name
+                if active_id == identifier and name != self.active_model:
+                    if model == self.active_model and selected_id is None:
+                        selected = name
+                    self.set_active_model(name)
             self.populate(self.models, catalog, selected)
             # Keep the entered password across Save only for the profile just written.
             keep_password = (saved_conninfo is not None and selected == model
@@ -273,12 +287,36 @@ class ConnectDialog(tk.Toplevel):
         if name is not None:
             self.run(self.controller.create_model, (name,), 'Creating model…', lambda _: self.reload(name))
 
+    def rename_model(self):
+        previous = self.selection(self.models)
+        name = simpledialog.askstring('Rename model', 'Model name', initialvalue=previous, parent=self)
+        if name is None or name == previous:
+            return
+        profile = self.selection(self.profiles)
+        def renamed(_):
+            if self.active_model == previous:
+                self.set_active_model(name)
+            self.reload(name, profile)
+
+        self.connecting = True
+        self.run(self.controller.rename_model, (self.model_ids[previous], previous, name),
+                 'Renaming model…', renamed)
+
+    def set_active_model(self, name):
+        self.active_model = name
+        if self.model_changed:
+            self.model_changed(name)
+
+    def edit_profile_name(self):
+        self.name.focus_set()
+        self.name.selection_range(0, 'end')
+
     def remove_model(self):
         model = self.selection(self.models)
         if model and model != self.active_model and messagebox.askyesno(
                 'Delete model', f'Delete “{model}” and all its connections, saved SQL, table settings, '
                 'and custom relationships?', parent=self, default='no'):
-            self.run(self.controller.remove_model, (model,), 'Deleting model…', lambda _: self.reload(self.active_model))
+            self.run(self.controller.remove_model, (self.model_ids[model],), 'Deleting model…', lambda _: self.reload(self.active_model))
 
     def previous_profile(self, model):
         name = self.selection(self.profiles)
@@ -302,7 +340,7 @@ class ConnectDialog(tk.Toplevel):
         except ValueError as exc:
             self.status.configure(text=str(exc))
             return
-        args = (model, name, text, previous)
+        args = (self.model_ids[model], name, text, previous)
         if connect:
             self.connecting = True
             self.run(self.controller.connect_profile, (*args, self.password.get()), 'Connecting…', lambda _: self.connected())
@@ -320,7 +358,7 @@ class ConnectDialog(tk.Toplevel):
         previous = self.previous_profile(model)
         if previous and messagebox.askyesno('Delete connection', f'Delete “{previous[0]}” from “{model}”?',
                                             parent=self, default='no'):
-            self.run(self.controller.remove_connection, (model, previous), 'Deleting connection…',
+            self.run(self.controller.remove_connection, (self.model_ids[model], previous), 'Deleting connection…',
                      lambda _: self.saved_profile(model, previous, None))
 
     def test_profile(self):

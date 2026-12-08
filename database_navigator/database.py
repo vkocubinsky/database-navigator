@@ -282,9 +282,10 @@ class PostgreSQLDataAccess:
             with self.pool.connection() as connection:
                 yield connection
 
-    def check_connection(self):
+    def check_connection(self) -> str:
+        """Verify the pool and return the database name reported by PostgreSQL."""
         with self.connection() as connection:
-            connection.execute('SELECT 1').fetchone()
+            return connection.execute('SELECT pg_catalog.current_database()').fetchone()[0]
 
     def list_tables(self) -> tuple[TableSummary, ...]:
         with self.connection() as connection, connection.cursor() as cursor:

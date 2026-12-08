@@ -71,11 +71,12 @@ def filter_tables(tables, search):
 class Navigation:
     """Asynchronous navigation with independent PostgreSQL and application settings workers."""
 
-    def __init__(self, data_access: PostgreSQLDataAccess | None, *, model=None, application_database=DEFAULT_DATABASE):
+    def __init__(self, data_access: PostgreSQLDataAccess | None, *, model=None, model_id=None, application_database=DEFAULT_DATABASE):
         validate_configuration(model, application_database)
         self.model = model
         self.application_database = application_database
         self.profile_name = None
+        self.database_name = None
         self._next_connection = None
         self._switch_lock = Lock()
         self.label = data_access.label if data_access is not None else 'Disconnected'
@@ -86,7 +87,7 @@ class Navigation:
             return nullcontext(_PostgresSession(data_access, self._metadata))
 
         def settings_session():
-            return closing(_SettingsSession(model, application_database))
+            return closing(_SettingsSession(model, application_database, model_id=model_id))
 
         self._postgres = DatabaseWorkers(postgres_session, on_closed=data_access.close if data_access else None, name='postgres')
         self._sqlite = DatabaseWorkers(settings_session, max_workers=1, name='sqlite')
@@ -107,9 +108,10 @@ class Navigation:
 
     def next_browser(self):
         """Transfer the verified pool after this browser's workers have stopped."""
-        reader, model, name = self._next_connection
-        browser = Navigation(reader, model=model, application_database=self.application_database)
+        reader, model, model_id, name, database_name = self._next_connection
+        browser = Navigation(reader, model=model, model_id=model_id, application_database=self.application_database)
         browser.profile_name = name
+        browser.database_name = database_name
         browser.label = f'{model} / {name}'
         self._next_connection = None
         return browser
@@ -126,18 +128,18 @@ class Navigation:
                 raise ValueError('A connection is already opening.')
             reader = PostgreSQLDataAccess(conninfo, password=password)
             try:
-                yield self._postgres.submit(lambda _: reader.check_connection())
-                yield self._sqlite.submit(lambda s: s.catalog_store.save_connection(
+                database_name = yield self._postgres.submit(lambda _: reader.check_connection())
+                model_id, model_name = yield self._sqlite.submit(lambda s: s.catalog_store.save_connection(
                     model, name, conninfo, previous, remember=True))
             except BaseException:
                 reader.close()
                 raise
-            self._next_connection = reader, model, name
+            self._next_connection = reader, model_name, model_id, name, database_name
         finally:
             self._switch_lock.release()
 
-    def startup_connection(self):
-        return self._sqlite.submit(lambda session: session.catalog_store.startup_connection())
+    def startup_connection(self, *, with_id=False):
+        return self._sqlite.submit(lambda session: session.catalog_store.startup_connection(with_id=with_id))
 
     def reset_metadata(self):
         self._metadata.reset()
@@ -239,14 +241,21 @@ class Navigation:
     def model_settings(self) -> Future:
         return self._sqlite.submit('model_settings')
 
-    def model_overview(self) -> Future:
-        return self._sqlite.submit(lambda session: session.store.model_overview(session.model))
+    def model_overview(self, *, include_row_limit=False) -> Future:
+        return self._sqlite.submit(lambda session: session.store.model_overview(
+            session.model_id, include_row_limit=include_row_limit))
 
     def open_model(self) -> Future:
         return self._sqlite.submit('startup_sql' if self.profile_name is not None else 'open_model')
 
     def connection_catalog(self) -> Future:
         return self._sqlite.submit(lambda session: session.catalog_store.connection_catalog())
+
+    def dialog_catalog(self) -> Future:
+        return self._sqlite.submit('dialog_catalog')
+
+    def rename_model(self, model_id, previous, name) -> Future:
+        return self._sqlite.submit('rename_model', model_id, previous, name)
 
     def create_model(self, name) -> Future:
         return self._sqlite.submit(lambda session: session.catalog_store.create_model(name))
@@ -265,6 +274,12 @@ class Navigation:
 
     def startup_sql(self) -> Future:
         return self._sqlite.submit('startup_sql')
+
+    def row_limit(self) -> Future:
+        return self._sqlite.submit(lambda session: session.store.row_limit(session.model_id))
+
+    def save_row_limit(self, limit) -> Future:
+        return self._sqlite.submit(lambda session: session.store.set_row_limit(session.model_id, limit))
 
     def _settings_table(self, table):
         if isinstance(table, TableRef):
@@ -345,7 +360,8 @@ def validate_configuration(model, path):
 class _SettingsSession:
     """Model-scoped SQLite operations on the thread that owns the store."""
 
-    def __init__(self, model, path):
+    def __init__(self, model, path, *, model_id=None):
+        self._model_id = model_id
         self.model = model
         self.path = path
         self._store = None
@@ -367,37 +383,54 @@ class _SettingsSession:
         if self._store is not None:
             self._store.close()
 
+    @property
+    def model_id(self):
+        if self._model_id is None and self.model is not None:
+            self._model_id = self.store.bind_model(self.model)
+        return self._model_id
+
+    def dialog_catalog(self):
+        active_id = self.model_id
+        catalog, ids = self.catalog_store.connection_catalog(with_ids=True)
+        return catalog, ids, active_id
+
+    def rename_model(self, model_id, previous, name):
+        active_id = self.model_id
+        self.catalog_store.rename_model(model_id, previous, name)
+        if active_id == model_id:
+            self.model = name
+
     def model_settings(self):
-        return self.store.model_settings(self.model)
+        return self.store.model_settings(self.model_id)
 
     def remove_model(self, name):
-        if name == self.model:
+        if self.model is not None and self.catalog_store.model_id(name) == self.model_id:
             raise ValueError('The model open in this browser cannot be deleted.')
         self.catalog_store.remove_model(name)
 
     def open_model(self):
-        self.store.remember_open_model(self.model)
+        self.store.remember_open_model(self.model_id)
         return self.startup_sql()
 
     def startup_sql(self):
         """Read local preferences only; never open the browsed database."""
-        return self.store.startup_sql(self.model)
+        return self.store.startup_sql(self.model_id)
 
     def custom_relationships(self):
-        return self.store.relationships(self.model)
+        return self.store.relationships(self.model_id)
 
     def relationship_keys(self):
         return tuple(replace(record.relationship, relationship_id=record.id)
                      for record in self.custom_relationships())
 
     def write_relationship(self, identifier, key):
-        return self.store.save_relationship(self.model, StoredRelationship(identifier, key))
+        return self.store.save_relationship(self.model_id, StoredRelationship(identifier, key))
 
     def delete_custom_relationship(self, identifier):
-        self.store.delete_relationship(self.model, identifier)
+        self.store.delete_relationship(self.model_id, identifier)
 
     def save_startup_sql(self, text):
-        self.store.set_startup_sql(self.model, text)
+        self.store.set_startup_sql(self.model_id, text)
 
     def remember_send(self, number, sql):
         if number > self._last_successful_send:
@@ -407,14 +440,14 @@ class _SettingsSession:
     def editable_preferences(self, ref):
         saved = {}
         try:
-            selected = self.store.selected_columns(self.model, ref)
+            selected = self.store.selected_columns(self.model_id, ref)
             if selected:
                 saved['columns'] = selected
         except ValueError as exc:
             saved['columns'] = ()
             saved['columns_error'] = str(exc)
         try:
-            order = self.store.sort_order(self.model, ref)
+            order = self.store.sort_order(self.model_id, ref)
             if order:
                 saved['order_by'] = order
         except ValueError as exc:
@@ -424,9 +457,9 @@ class _SettingsSession:
 
     def defaults_for(self, ref):
         key = (self.model, ref.schema, ref.name)
-        direction = self.store.default_direction(self.model, ref)
+        direction = self.store.default_direction(self.model_id, ref)
         saved = {} if direction is None else {'default_direction': direction}
-        records = self.store.default_relationships(self.model, ref)
+        records = self.store.default_relationships(self.model_id, ref)
         for record in records:
             saved[f'default_{record.direction}_link'] = record
         return key, saved
@@ -435,23 +468,23 @@ class _SettingsSession:
         if direction not in ('child', 'parent'):
             raise ValueError('Unknown navigation direction.')
         if link is None:
-            self.store.set_default_direction(self.model, ref, direction)
+            self.store.set_default_direction(self.model_id, ref, direction)
         else:
             owner = link.relationship.child_table if direction == 'parent' else link.relationship.parent_table
             if direction != link.direction or owner != ref:
                 raise ValueError('Selected relationship does not match this table and direction.')
-            self.store.save_navigation_default(self.model, ref, link.selection)
+            self.store.save_navigation_default(self.model_id, ref, link.selection)
 
     def write_preference(self, ref, property_name, choices):
         if property_name == 'columns':
-            self.store.set_selected_columns(self.model, ref, choices)
+            self.store.set_selected_columns(self.model_id, ref, choices)
         elif property_name == 'order_by':
-            self.store.set_sort_order(self.model, ref, choices)
+            self.store.set_sort_order(self.model_id, ref, choices)
         else:
             raise ValueError('Unsupported table preference.')
 
     def query_options(self, ref):
-        return self.store.selected_columns(self.model, ref), self.store.sort_order(self.model, ref)
+        return self.store.selected_columns(self.model_id, ref), self.store.sort_order(self.model_id, ref)
 
 
 class _PostgresSession:

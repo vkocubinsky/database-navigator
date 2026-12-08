@@ -22,7 +22,10 @@ from .query import Query
 from .relationships import NavigationLink
 
 
-__all__ = ["BrowsingState", "Visit", "NavigationDefaults"]
+__all__ = ["BrowsingState", "Visit", "NavigationDefaults", "DEFAULT_LIMIT"]
+
+
+DEFAULT_LIMIT = 50
 
 
 class NavigationDefaults:
