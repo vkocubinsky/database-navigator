@@ -25,14 +25,14 @@ from threading import Lock
 
 from .metadata_models import Relationship, Table, TableDetails, TableRef, TableSummary
 from .metadata_cache import MetadataCache
-from .query import (Query, QueryGenerator, base_table_for_query, derived_reference,
+from .query import (Query, QueryGenerator,
                     parse_table, postgres_identifier, primary_key_values, qualified_table, validate_limit)
 from .relationships import NavigationLink, default_link_index, merge_relationships, navigation_links
 from .storage import ApplicationStore, DEFAULT_DATABASE, validate_relationship, validate_application_database
 from .storage_models import StoredRelationship
 from .worker import DatabaseWorkers, worker_steps
 from .connection_settings import profile_conninfo
-from .database import PostgreSQLDataAccess, test_profile_connection
+from .database import PostgreSQLDataAccess, TableNotFoundError, test_profile_connection
 
 
 __all__ = [
@@ -50,8 +50,6 @@ __all__ = [
     "merge_relationships",
     "validate_limit",
     "parse_table",
-    "derived_reference",
-    "base_table_for_query",
     "primary_key_values",
 ]
 
@@ -144,21 +142,17 @@ class Navigation:
     def reset_metadata(self):
         self._metadata.reset()
 
-    def base_table(self, statement):
-        """Use the generated destination or infer the base table from editor SQL."""
-        return base_table_for_query(statement)
-
-    def initial_child_table(self, query=None):
-        if query is None:
-            return '', ''
-        table = self.base_table(query)
-        return parse_table(table)
-
     def validate_row_key(self, key, row):
         return primary_key_values(key, tuple(row), tuple(row.values()))
 
     def query(self, sql, limit, parameters=()) -> Future:
         return self._postgres.submit('query', sql, limit, parameters)
+
+    def query_with_origins(self, sql, limit, parameters=()) -> Future:
+        return self._postgres.submit(lambda session: session.data_access.query_with_origins(sql, limit, parameters))
+
+    def source_attributes(self, oid) -> Future:
+        return self._read_metadata('source_attributes', oid)
 
     def send_editor_query(self, query: Query, limit) -> Future:
         """Once a Send starts, remember its successful SQL even if the view changes."""
@@ -168,18 +162,18 @@ class Navigation:
     def start_editor_query(self, query: Query, limit):
         """Return the row future and the completion future for the same Send."""
         number = next(self._send_numbers)
-        rows = self.query(query.statement, limit, query.parameters)
+        rows = self.query_with_origins(query.statement, limit, query.parameters)
         return rows, self._finish_send(rows, number, query.text)
 
     @worker_steps(finish_started=True)
     def _finish_send(self, read, number, text):
-        rows = yield read
+        columns, rows, _ = yield read
         if self.model is not None:
             try:
                 yield self._sqlite.submit('remember_send', number, text)
             except Exception as exc:
-                return rows, exc
-        return rows, None
+                return (columns, rows), exc
+        return (columns, rows), None
 
     def _read_metadata(self, operation, *args):
         # A request queued before reset may finish, but cannot refill the new cache.
@@ -191,6 +185,9 @@ class Navigation:
 
     def table_completions(self) -> Future:
         return self._read_metadata('table_completions')
+
+    def column_completions(self, table: str) -> Future:
+        return self._read_metadata('column_completions', table)
 
     @worker_steps
     def _prepare_query(self, operation, ref, *args):
@@ -517,6 +514,9 @@ class _PostgresSession:
     def details(self, ref):
         return self.data_access.details(ref)
 
+    def source_attributes(self, oid, generation):
+        return self.metadata.source_attributes(self.data_access, oid, generation)
+
     def resolve_ref(self, table, generation):
         return self.metadata.resolve_table(self, table, generation)
 
@@ -565,6 +565,21 @@ class _PostgresSession:
     def _columns(self, ref, generation):
         table = self.metadata.table(self.data_access, ref, generation)
         return tuple(column.name for column in table.columns)
+
+    def column_completions(self, table, generation):
+        schema, name = parse_table(table)
+        try:
+            ref = TableRef(schema, name) if schema else self.resolve_ref(name, generation)
+            columns = self._columns(ref, generation)
+        except TableNotFoundError:
+            return ()  # The editor can contain an unfinished table name.
+        names = []
+        for column in columns:
+            try:
+                names.append(postgres_identifier(column))
+            except ValueError:
+                continue
+        return tuple(names)
 
     def relationship_columns(self, schema, table):
         """Fresh, read-only endpoint discovery, independent of cached navigation metadata."""

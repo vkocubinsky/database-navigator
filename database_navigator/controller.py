@@ -21,6 +21,8 @@ Callbacks receive data, never workers or database connections. Views may add
 validity predicates for focus, editor revisions and the lifetime of a dialog.
 """
 
+import time
+
 from .navigation import Navigation
 from .query import Query, validate_limit
 from .relationships import default_link_index
@@ -47,7 +49,7 @@ class NavigationController:
 
     @property
     def current_table(self):
-        return self.navigation.base_table(self.visit.query) if self.visit else None
+        return self.visit.source_table if self.visit else None
 
     @property
     def closed(self):
@@ -79,9 +81,7 @@ class NavigationController:
             raise ValueError('Enter a SELECT query before pressing Send.')
         previous = self.visit.query if self.visit else None
         # An unchanged generated query retains bound values on Send.
-        query = previous if previous and previous.text == text else Query(text, text)
-        self.navigation.base_table(query)
-        return query
+        return previous if previous and previous.text == text else Query(text, text)
 
     def add_visit(self, query, limit):
         validate_limit(limit)
@@ -147,6 +147,8 @@ class NavigationController:
             elif visit.links == []:
                 visit.related_index = 0
             visit.links = None
+            visit.source_table = None
+            visit.source_columns = ()
         self._metadata_reset(self.visit)
 
     def relationship_editor(self):
@@ -227,15 +229,15 @@ class NavigationController:
     def test_connection(self, conninfo, password=None, **callbacks):
         self.submit(self.navigation.test_connection, (conninfo, password), **callbacks)
 
-    def load_diagram(self, *, completed, failed, current):
+    def load_diagram(self, table=None, *, completed, failed, current):
         """Deliver the current visit's diagram while its relationship snapshot is valid."""
         visit = self.visit
-        if visit is None or visit.links is None:
+        if visit is None or visit.links is None or visit.source_table is None:
             return
         links = visit.links
         active = self._navigation_current(
             lambda: self.visit is visit and visit.links is links and current(), selection=False)
-        self.submit(self.navigation.relationship_diagram, (self.current_table,), completed, failed, active)
+        self.submit(self.navigation.relationship_diagram, (table or visit.source_table,), completed, failed, active)
 
     @staticmethod
     def visible_links(links, search, direction):
@@ -253,7 +255,6 @@ class NavigationController:
     def load_visit(self, visit, *, rows_ready, links_ready, defaults_ready,
                    query_failed, metadata_failed, status, startup_save_failed=None, startup_saved=lambda: None):
         current = self._navigation_current(lambda: True, selection=False)
-        table = self.navigation.base_table(visit.query)
 
         def metadata_ready(links):
             visit.links = links
@@ -285,8 +286,8 @@ class NavigationController:
             if visit.links is not None:
                 metadata_ready(visit.links)
             else:
-                status(f'{len(visit.rows)} rows fetched. Discovering relationships for {table}…')
-                self.submit(self.navigation.navigation_links, (table,), metadata_ready, metadata_failed, current)
+                status(f'{len(visit.rows)} rows fetched. Discovering relationships for {visit.source_table.display_table}…')
+                self.submit(self.navigation.navigation_links, (visit.source_table,), metadata_ready, metadata_failed, current)
 
         def loaded_defaults(result):
             key, saved = result
@@ -299,17 +300,36 @@ class NavigationController:
                 defaults_ready(visit.direction)
             discover()
 
-        def loaded_rows(result):
-            visit.columns, visit.rows = result
-            rows_ready(result)
-            if not current() or not visit.rows:
-                return
+        def load_relationships():
             if self.navigation.model and visit.defaults is None:
-                status(f'Loading navigation defaults for {table}…')
-                self.read_after_saves(self.navigation.navigation_defaults, (table,),
+                status(f'Loading navigation defaults for {visit.source_table.display_table}…')
+                self.read_after_saves(self.navigation.navigation_defaults, (visit.source_table,),
                                       loaded_defaults, metadata_failed, current)
             else:
                 discover()
+
+        def loaded_rows(result):
+            if visit.rows is None:
+                visit.master_fetch_seconds = time.monotonic() - query_started
+            visit.columns, visit.rows, visit.origins = result
+            rows_ready((visit.columns, visit.rows))
+            if not current() or not visit.rows:
+                return
+            if visit.source_table is not None:
+                load_relationships()
+                return
+            oid = next((oid for oid, _ in visit.origins if oid), None)
+            if oid is None:
+                metadata_ready([])
+                return
+
+            def resolved(attributes):
+                visit.source_table, names = attributes
+                visit.source_columns = tuple(names.get(number) if table == oid else None
+                                             for table, number in visit.origins)
+                load_relationships()
+
+            self.submit(self.navigation.source_attributes, (oid,), resolved, metadata_failed, current)
 
         def failed(exc):
             visit.error = str(exc)
@@ -323,11 +343,12 @@ class NavigationController:
                 startup_save_failed(save_error)
 
         if visit.rows is not None:
-            loaded_rows((visit.columns, visit.rows))
+            loaded_rows((visit.columns, visit.rows, visit.origins))
         elif visit.error:
             query_failed(visit.error)
         else:
-            status(f'Executing query for {table}…')
+            status('Executing query…')
+            query_started = time.monotonic()
             if startup_save_failed is not None:
                 rows, completion = self.navigation.start_editor_query(visit.query, visit.limit)
                 self.tasks.watch(rows, loaded_rows, failed, current)
@@ -335,12 +356,12 @@ class NavigationController:
                 # can refresh the model even after the user leaves this visit.
                 self.tasks.watch(completion, sent, lambda exc: None)
             else:
-                self.submit(self.navigation.query, (visit.query.statement, visit.limit, visit.query.parameters),
+                self.submit(self.navigation.query_with_origins, (visit.query.statement, visit.limit, visit.query.parameters),
                             loaded_rows, failed, current)
 
     def save_navigation_default(self, direction, link, failed, *, saved=lambda: None):
         visit = self.visit
-        if not self.navigation.model or visit is None or visit.defaults is None:
+        if not self.navigation.model or visit is None or visit.defaults is None or visit.source_table is None:
             return
         direction = direction.lower()
         name = f'default_{direction}_link' if link is not None else 'default_direction'
@@ -356,7 +377,7 @@ class NavigationController:
             defaults.complete(token, succeeded=False)
             failed(exc)
 
-        table = self.navigation.base_table(visit.query)
+        table = visit.source_table
         self.queue_ordered(self.navigation.save_navigation_default, (table, direction, link), completed, error)
 
     def load_related(self, link, row, limit, *, prepared, completed, failed, current):
@@ -390,10 +411,12 @@ class NavigationController:
     def table_completions(self, *, completed, failed, current):
         self.submit(self.navigation.table_completions, (), completed, failed, current)
 
+    def column_completions(self, table, *, completed, failed, current):
+        self.submit(self.navigation.column_completions, (table,), completed, failed, current)
+
     def _accept_open(self, query, limit, before_open, opened, failed):
         """Commit the prepared query and its original limit together."""
         try:
-            self.navigation.base_table(query)
             before_open()
             visit = self.add_visit(query, limit)
         except ValueError as exc:
@@ -484,8 +507,8 @@ class RelationshipEditorController:
     def __init__(self, browser: NavigationController):
         self._browser = browser
         self.model = browser.navigation.model
-        visit = browser.visit
-        self.child = browser.navigation.initial_child_table(visit.query if visit else None)
+        table = browser.current_table
+        self.child = (table.schema, table.name) if table else ('', '')
 
     def list_relationships(self, *, completed, failed, current):
         self._browser.queue_ordered(self._browser.navigation.custom_relationships, (),

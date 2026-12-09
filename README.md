@@ -9,7 +9,8 @@ application preferences and custom relationship declarations.
 
 ## Screenshots
 
-Browse customers and their rentals, with the generated relationship query visible:
+The 0.12.0 screenshot shows customers and their rentals with the generated
+relationship query. Version 0.15.0 detects the browsing table automatically.
 
 ![Sakila customers, related rentals, and generated SQL in Database Navigator](images/sakila-browsing.png)
 
@@ -152,7 +153,11 @@ the table list. Saved startup SQL is unchanged.
 **Free SQL** colors keywords, strings, numbers, and comments as you type.
 Start typing a table or view name after `FROM` or `JOIN` to see suggestions.
 For example, `FROM public.fil` suggests names starting with `fil` in that
-PostgreSQL schema. Use ↑ or ↓ to select a match, then Tab or Enter to insert
+PostgreSQL schema. In a simple SELECT, you can also type a column prefix to
+see columns from tables named in `FROM` and `JOIN`. With `FROM film AS f`,
+typing `f.` shows only that table’s columns. If joined tables share a column
+name, a bare prefix offers both qualified names.
+Use ↑ or ↓ to select a match, then Tab or Enter to insert
 it. Escape dismisses the suggestions. Click **Send** when the query is ready.
 Free SQL remembers the last query you ran successfully with **Send** or its
 keyboard shortcuts. The next time you open the same model, the editor displays
@@ -171,15 +176,25 @@ related data into the master view; **Back** and **Forward** navigate history.
 - **Model…** shows the model’s default row limit, saved startup SQL, custom relationships, and connection profiles.
   The current profile is marked **Current**. Select a profile and click **Connect…**
   to review it before switching. **Manage relationships…** opens the relationship editor.
-- **View diagram** shows the current table's direct relationships.
+- **View diagram** in Master rows shows the master table’s direct relationships.
+  In Details, the same button centers the diagram on the selected linked table,
+  even when there are no detail rows. The window title identifies the table.
 - **Choose columns…** and **Set sort order…** customize related-table queries for a model.
 - **Generated SQL** is always visible below the detail rows. It shows the current
   related query, including the selected columns and sort order. Drag the divider
   to resize the preview.
 - **Help** lists keyboard shortcuts.
 
-Return navigation key columns under their original names. For complex SQL, a
-comment such as `-- derived: public.orders` identifies the navigation table.
+Navigator browses relationships for the first result column that PostgreSQL
+can trace to a table. In a join, put a column from the table you want to browse
+first. Column aliases are fine. To browse details, include every column of
+that table used in a parent or child relationship. If any are missing, the
+master rows stay visible and **Send** opens a popover listing the columns
+to add. Editing or pressing Escape closes it. Click **Show missing columns**
+beside Free SQL to reopen it, or focus the control and press Space or Enter. This
+requirement applies in both directions, even when the list is filtered.
+Expression-only queries display their results without a relationship table.
+
 Generated PostgreSQL SQL requires unquoted lowercase identifiers. **Open row**
 requires a declared primary key; views can have custom relationships but cannot
 use Open row.

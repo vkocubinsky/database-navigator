@@ -112,6 +112,9 @@ class DataTable(ttk.Frame):
     def focus_set(self):
         self._tree.focus_set()
 
+    def has_keyboard_focus(self):
+        return self.focus_get() is self._tree
+
     def can_focus(self):
         return self.winfo_ismapped() and not self._tree.instate(['disabled']) and bool(self.rows)
 

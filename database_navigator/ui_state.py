@@ -18,6 +18,7 @@
 
 from dataclasses import dataclass, field
 
+from .metadata_models import TableRef
 from .query import Query
 from .relationships import NavigationLink
 
@@ -70,6 +71,31 @@ class Visit:
     restore_link: NavigationLink | None = None
     defaults: NavigationDefaults | None = None
     defaults_applied: bool = False
+    origins: tuple[tuple[int, int], ...] = ()
+    source_table: TableRef | None = None
+    source_columns: tuple[str | None, ...] = ()
+    master_fetch_seconds: float = 0.0
+
+    def relationship_row(self, link, index):
+        """Read only direct source columns, by position regardless of their output labels."""
+        if message := self.relationship_key_hint():
+            raise ValueError(message)
+        values = {}
+        for name in link.selected_columns:
+            positions = [i for i, column in enumerate(self.source_columns) if column == name]
+            if len(positions) != 1:
+                raise ValueError(f'Return {self.source_table.display_table}.{name} only once to browse this relationship.')
+            values[name] = self.rows[index][positions[0]]
+        if any(value is None for value in values.values()):
+            raise ValueError(f'This row has no linked {link.display_table} row because its relationship key contains NULL.')
+        return values
+
+    def relationship_key_hint(self):
+        """All links for this visit contribute keys, including links hidden by a filter."""
+        needed = dict.fromkeys(name for link in self.links or () for name in link.selected_columns)
+        available = set(self.source_columns)
+        missing = [f'{self.source_table.display_table}.{name}' for name in needed if name not in available]
+        return f"Include {', '.join(missing)} in your SELECT to browse relationships." if missing else ''
 
 
 @dataclass

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.15.0
+
+- Free SQL completes column names from tables and views in simple `FROM` and
+  `JOIN` clauses. Type an alias followed by a dot to see that table’s columns.
+  Typing reuses cached column lists.
+- Relationship browsing now uses the first result column PostgreSQL can trace
+  to a table. Column aliases work, and the relationship heading names the source
+  table. Existing `-- derived:` comments are ordinary SQL comments.
+- For Python callers, `Navigation.query_with_origins()` returns column names,
+  rows, and PostgreSQL column origins. The SQL-text lookup helpers
+  `derived_reference()` and `base_table_for_query()` have been removed.
+- Relationship details require every column of the browsing table used by
+  any parent or child relationship. If a column is missing, **Send** lists
+  the columns to add in a popover over Free SQL. Click **Show missing columns**
+  to reopen it. The master rows stay visible, and the status shows their
+  row count and fetch time. Expression-only queries still show their results.
+- **View diagram** in Details shows the selected linked table’s direct parents
+  and children, even when there are no detail rows. Both diagram buttons use
+  the same window and preserve your browsing history.
+- Clicking from **Row limit** into Details keeps keyboard focus on the table.
+  Leaving the limit unchanged preserves the clicked row. If you change the
+  limit and move elsewhere while the rows refresh, focus stays where you moved it.
+
 ## 0.14.0
 
 - The README setup instructions now include the public repository’s HTTPS clone URL.

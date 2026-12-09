@@ -23,10 +23,10 @@ import tkinter as tk
 from .sql_lex import quoted_regions as _quoted_regions
 
 
-__all__ = ['SqlEditor', 'quoted_regions']
+__all__ = ['SqlEditor', 'SQL_KEYWORDS', 'quoted_regions']
 
 
-_KEYWORDS = frozenset('''
+SQL_KEYWORDS = frozenset('''
     ALL AND ANY AS ASC BETWEEN BY CASE CAST COLLATE CROSS CURRENT_DATE CURRENT_TIME
     CURRENT_TIMESTAMP DESC DISTINCT ELSE END ESCAPE EXCEPT EXISTS FALSE FETCH FILTER
     FIRST FOLLOWING FROM FULL GROUP GROUPS HAVING ILIKE IN INNER INTERSECT INTO IS
@@ -47,7 +47,7 @@ def _code_spans(sql, start, end):
     for match in _CODE_TOKEN.finditer(sql, start, end):
         if match.lastgroup == 'number':
             yield 'number', match.start(), match.end()
-        elif match[0].upper() in _KEYWORDS:
+        elif match[0].upper() in SQL_KEYWORDS:
             yield 'keyword', match.start(), match.end()
 
 

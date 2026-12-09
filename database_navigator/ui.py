@@ -35,11 +35,21 @@ from .ui_order_dialog import OrderDialog
 from .ui_relationship_dialog import RelationshipDialog
 from .ui_diagram_dialog import DiagramDialog
 from .ui_table_dialog import TableDialog
+from .ui_missing_columns import MissingColumnsPopover
 from .ui_sql_completion import TableCompletion
 from .ui_sql_syntax import SqlEditor
 
 
 __all__ = ["Navigator", "main"]
+
+
+MISSING_KEYS_DETAIL = 'Related rows are unavailable because the master query is missing columns.'
+
+
+def _show_detail_message(parent, message):
+    label = ttk.Label(parent, text=message, anchor='w', justify='left', width=1, wraplength=440)
+    label.pack(fill='x', pady=5)
+    label.bind('<Configure>', lambda event: label.configure(wraplength=max(1, event.width - 4)))
 
 
 class RelatedContent(ttk.Frame):
@@ -49,6 +59,7 @@ class RelatedContent(ttk.Frame):
         super().__init__(parent)
         self.link = link
         self.loading = False
+        self.requested_limit = None
         self.primary_key = None
         self.primary_key_error = None
         self.grid = None
@@ -65,7 +76,7 @@ class RelatedContent(ttk.Frame):
         for widget in self.content.winfo_children():
             widget.destroy()
         if message:
-            ttk.Label(self.content, text=message, wraplength=440).pack(anchor="w", pady=5)
+            _show_detail_message(self.content, message)
 
     def show_result(self, result, limit):
         self.clear()
@@ -192,24 +203,20 @@ class Navigator(ttk.Frame):
         master.add(query_pane, weight=0)
         query_header = ttk.Frame(query_pane)
         query_header.pack(fill="x", pady=(0, 6))
-        self.send_button = ttk.Button(query_header, text="Send", command=self.send_from_button)
+        self.send_button = ttk.Button(query_header, text="Send", width=-4, command=self.send_from_button)
         self.send_button.pack(side="right", padx=(0, 16))
-        self.choose_table_button = ttk.Button(query_header, text='From table…', command=self.choose_table)
+        self.choose_table_button = ttk.Button(query_header, text='From table…', width=-1, command=self.choose_table)
         self.choose_table_button.pack(side='right', padx=(0, 6))
-        ttk.Label(query_header, text="Free SQL", width=1,
-                  font=("TkDefaultFont", 12, "bold")).pack(side="left", fill='x', expand=True)
-        navigation_hint = ttk.Label(
-            query_pane,
-            text='For complex SQL, choose the navigation table with -- derived: schema.table',
-            font='TkSmallCaptionFont', width=1, wraplength=440, justify='left')
-        navigation_hint.pack(side='bottom', fill='x', padx=(0, 16), pady=(6, 0))
-        navigation_hint.bind('<Configure>', lambda event: navigation_hint.configure(
-            wraplength=max(1, event.width)))
+        query_caption = ttk.Frame(query_header)
+        query_caption.pack(side='left', fill='x', expand=True)
+        title = ttk.Label(query_caption, text="Free SQL", font=("TkDefaultFont", 12, "bold"))
+        title.pack(side='left')
         editor_frame = ttk.Frame(query_pane)
         editor_frame.pack(fill="both", expand=True)
         self._editor_font = font.nametofont('TkFixedFont', root=root).copy()
         self._editor_font.configure(size=self._editor_font.actual('size') + 2)
         self.editor = SqlEditor(editor_frame, height=8, width=1, wrap="none", undo=True, font=self._editor_font)
+        self.key_notice = MissingColumnsPopover(self, query_caption, title, self.editor)
         editor_y = ttk.Scrollbar(editor_frame, orient="vertical", command=self.editor.yview)
         editor_x = ttk.Scrollbar(editor_frame, orient="horizontal", command=self.editor.xview)
         self.editor.configure(yscrollcommand=editor_y.set, xscrollcommand=editor_x.set)
@@ -227,7 +234,8 @@ class Navigator(ttk.Frame):
         browse_shortcut = '<Option-Return>' if root.tk.call('tk', 'windowingsystem') == 'aqua' else '<Alt-Return>'
         self.editor.bind(browse_shortcut, lambda event: self.send(event, focus_results=True))
         self.completion = TableCompletion(self, self.editor, self.controller.table_completions,
-                                          self.grid_shortcut_modified, self._set_stage)
+                                          self.controller.column_completions, self.grid_shortcut_modified,
+                                          self._set_stage)
         rows_pane = ttk.Frame(master)
         master.add(rows_pane, weight=1)
         rows_header = ttk.Frame(rows_pane)
@@ -275,6 +283,9 @@ class Navigator(ttk.Frame):
         self.order_button = ttk.Button(query_controls, text='Set sort order…', state='disabled',
                                        command=lambda: self.edit_property('order_by'))
         self.order_button.pack(side='right', padx=(6, 0))
+        self.detail_diagram_button = ttk.Button(query_controls, text='View diagram', state='disabled',
+                                               command=lambda: self.show_diagram(details=True))
+        self.detail_diagram_button.pack(side='right', padx=(6, 0))
         _wrap_control_groups(action_bar, query_controls, open_controls, align='e')
         ttk.Label(direction_bar, text="Show:").pack(side="left", padx=(0, 6))
         self.related_direction = tk.StringVar(value="Parent")
@@ -338,37 +349,49 @@ class Navigator(ttk.Frame):
                                            current=lambda: self._limit_revision == 0)
         self.editor.focus_set()
 
-    def show_diagram(self):
-        if not self._links_ready:
+    def show_diagram(self, *, details=False):
+        if not self._links_ready or (details and self.related_index is None):
             return
         if self.diagram_dialog is None or not self.diagram_dialog.winfo_exists():
             self.diagram_dialog = DiagramDialog(self, self.select_diagram_link)
+        if self.diagram_dialog.details != details:
+            self.diagram_dialog.snapshot = None
+            self.diagram_dialog.set_details(details)
         self.diagram_dialog.lift()
         self.update_diagram()
 
     def update_diagram(self, message=None):
         self.diagram_button.configure(state='normal' if self._links_ready else 'disabled')
+        detail_table = self.links[self.related_index].ref if self._links_ready and self.related_index is not None else None
+        self.detail_diagram_button.configure(state='normal' if detail_table else 'disabled')
         dialog = self.diagram_dialog
         if dialog is None or not dialog.winfo_exists():
             return
-        if not self._links_ready:
+        table = detail_table if dialog.details else self.controller.current_table
+        if not self._links_ready or table is None:
             dialog.snapshot = None
-            dialog.message(message or 'Loading the current table’s relationships…')
+            dialog.title('Relationship diagram')
+            dialog.message(message or ('Select a linked table to view its diagram.' if self._links_ready
+                                       else 'Loading the current table’s relationships…'))
             return
-        # Keep the same drawing while rows or the selected relationship change.
-        snapshot = self.links
-        if dialog.snapshot is snapshot:
-            dialog.highlight(self.related_index)
+        if dialog.snapshot and dialog.snapshot[0] is self.links and dialog.snapshot[1] == table:
+            if not dialog.details:
+                dialog.highlight(self.related_index)
             return
+        snapshot = (self.links, table)
         dialog.snapshot = snapshot
+        dialog.title(f'Relationship diagram — {table.display_table}')
         dialog.message('Loading relationships…')
+
+        def loaded(result):
+            dialog.show(*result, None if dialog.details else self.related_index)
 
         def failed(exc):
             dialog.snapshot = None
             dialog.message(f'Could not load diagram: {exc}')
 
-        self.controller.load_diagram(completed=lambda result: dialog.show(*result, self.related_index),
-                                     failed=failed, current=dialog.winfo_exists)
+        self.controller.load_diagram(table, completed=loaded, failed=failed,
+                                    current=lambda: dialog.winfo_exists() and dialog.snapshot is snapshot)
 
     def select_diagram_link(self, index):
         if not self._links_ready or not 0 <= index < len(self.links):
@@ -446,6 +469,7 @@ class Navigator(ttk.Frame):
 
     def editor_modified(self, event=None):
         if self.editor.edit_modified():
+            self.key_notice.dismiss()
             self._editor_revision += 1
             self.editor.edit_modified(False)
             self.editor.schedule_highlight()
@@ -554,9 +578,9 @@ class Navigator(ttk.Frame):
     def busy(self):
         return self.controller.busy
 
-    def _set_stage(self, text):
+    def _set_stage(self, text, *, timed=True):
         self._stage = text
-        self._stage_started = time.monotonic()
+        self._stage_started = time.monotonic() if timed else None
         if self._open_row_feedback == 'shortcut':
             self._open_row_feedback = None
         self._show_status(text)
@@ -575,7 +599,7 @@ class Navigator(ttk.Frame):
 
     def _poll(self):
         self.controller.poll()
-        if self.busy:
+        if self.busy and self._stage_started is not None:
             elapsed = time.monotonic() - self._stage_started
             self._show_status(f"{self._stage} ({elapsed:.1f}s)")
         self._poll_id = self.after(40, self._poll)
@@ -714,7 +738,7 @@ class Navigator(ttk.Frame):
             self._set_stage("Select a row before opening a related table.")
             return
         try:
-            row = self.results.selected_row()
+            row = self.controller.visit.relationship_row(section.link, selected)
             limit = self.row_limit()
         except ValueError as exc:
             self._set_stage(f"Error: {exc}")
@@ -725,6 +749,8 @@ class Navigator(ttk.Frame):
                                   failed=lambda exc: self._set_stage(f'Error: {exc}'))
 
     def _row_unavailable_reason(self, section, selected):
+        if self.key_notice.message:
+            return 'The master query is missing relationship columns.'
         if section is None:
             return 'Select a linked table first.'
         if section.primary_key_error:
@@ -946,6 +972,7 @@ class Navigator(ttk.Frame):
         self.completion.dismiss()
         self.controller.begin_visit()
         self._last_selection = None
+        self.key_notice.set_message('')
         self.clear_sections()
         self.links = []
         self._links_ready = False
@@ -957,7 +984,7 @@ class Navigator(ttk.Frame):
         self.results.show((), [])
         self.display_limit(visit.limit)
         self.history_buttons()
-        table = self.controller.current_table
+        self.related_list.heading("relationship", text="Relationship")
         self.editor_modified()
         editor_revision, focus_revision = self._editor_revision, self._editor_focus_revision
 
@@ -969,9 +996,17 @@ class Navigator(ttk.Frame):
             self.update_diagram(self._relationship_error)
 
         def metadata_ready(links):
+            if visit.source_table is None:
+                self._relationship_error = 'No source table could be identified for relationship browsing.'
+                self.clear_sections()
+                ttk.Label(self.sections, text=self._relationship_error, wraplength=440).pack(anchor='w')
+                self._set_stage(self._relationship_error)
+                self.update_diagram(self._relationship_error)
+                return
+            self.related_list.heading('relationship', text=f'Relationships for {visit.source_table.display_table}')
+            self.key_notice.set_message(visit.relationship_key_hint())
             self.links = links
             self._links_ready = True
-            self.update_diagram()
             self.clear_sections()
             self.populate_related()
             for button in self.direction_buttons:
@@ -982,13 +1017,15 @@ class Navigator(ttk.Frame):
                 self.related_list.focus(candidate)
                 self.related_list.see(candidate)
             self.select_related()
+            if remember_sql and editor_revision == self._editor_revision and not self.editor.edit_modified():
+                self.key_notice.show()
 
         def rows_ready(result):
             self.results.show(*result)
             if not self.rows:
-                self._set_stage(f"{table}: no rows found.")
+                self._set_stage("Query returned no rows.")
                 ttk.Label(self.sections, text="No rows selected.").pack(anchor="w")
-                self.update_diagram(f'{table}: no rows found. Relationships were not loaded.')
+                self.update_diagram('No rows found. Relationships were not loaded.')
                 return
             if visit.selected_index is not None:
                 index = min(visit.selected_index, len(self.rows) - 1)
@@ -1012,11 +1049,14 @@ class Navigator(ttk.Frame):
 
     def change_limit(self, event=None):
         try:
-            self.save_edited_limit(self.row_limit())
+            limit = self.row_limit()
+            self.save_edited_limit(limit)
         except ValueError as exc:
             self._set_stage(str(exc))
             return
-        self.select_row()
+        section = self.related_content
+        if section is not None and section.requested_limit != limit:
+            self.select_row()
 
     def select_row(self, event=None):
         signature = (self.results.selected_index(), self.related_index, self.limit.get())
@@ -1033,7 +1073,7 @@ class Navigator(ttk.Frame):
         section = self.related_content
         if section is not None:
             self.open_row_button.configure(state='disabled')
-            selected = bool(self.results.selected_index() is not None and self.rows)
+            selected = self.results.selected_index() is not None and self.rows and not self.key_notice.message
             self.open_button.configure(state="normal" if selected else "disabled")
             self.load_related(section)
         self.related_status(reset_timer=True)
@@ -1095,6 +1135,7 @@ class Navigator(ttk.Frame):
             return
         if event is not None and index is not None:
             self.save_navigation_default(self.links[index])
+        self.key_notice.dismiss()
         self.clear_content()
         self.related_index = index
         self.update_diagram()
@@ -1102,24 +1143,34 @@ class Navigator(ttk.Frame):
             self.related_content = RelatedContent(self.sections, self.links[index])
             self.detail_title.configure(text=f'Table: {self.links[index].display_table}')
             self.related_content.pack(fill="both", expand=True)
-            self.load_primary_key(self.related_content)
+            if not self.key_notice.message:
+                self.load_primary_key(self.related_content)
             if self.model:
                 self.columns_button.configure(state='normal')
                 self.order_button.configure(state='normal')
+        elif self.key_notice.message:
+            _show_detail_message(self.sections, MISSING_KEYS_DETAIL)
         else:
             message = "Select a linked table." if self.links else "No related tables found."
             if self.links and not self.related_list.get_children():
                 message = "No linked tables match your filters."
-            ttk.Label(self.sections, text=message).pack(anchor="w", pady=8)
+            _show_detail_message(self.sections, message)
         self.select_row()
 
     def related_status(self, *, reset_timer=False):
         section = self.related_content
+        count = len(self.rows)
+        master = f"{count} master {'row' if count == 1 else 'rows'} fetched"
+        if self.key_notice.message:
+            self._set_stage(f"{master} ({self.controller.visit.master_fetch_seconds:.1f}s).", timed=False)
+            return
         loading = section is not None and section.loading
         if loading:
             text = f"Loading linked table {section.link.display_table}…"
+        elif section is not None and section.grid is not None:
+            text = f"{master}. Linked table: {section.link.display_table}."
         elif section is not None:
-            text = f"{len(self.rows)} rows fetched. Linked table: {section.link.display_table}."
+            text = f"{master}."
         elif self.links:
             text = f"{len(self.rows)} rows fetched. Select a linked table."
         else:
@@ -1132,6 +1183,11 @@ class Navigator(ttk.Frame):
 
     def load_related(self, section):
         self.show_generated_sql()
+        section.requested_limit = None
+        if self.key_notice.message:
+            section.clear(MISSING_KEYS_DETAIL)
+            self.update_open_row()
+            return
         selected = self.results.selected_index()
         if selected is None or not self.rows:
             section.clear("No row selected.")
@@ -1139,23 +1195,41 @@ class Navigator(ttk.Frame):
             return
         try:
             limit = self.row_limit()
-            row = self.results.selected_row()
+            row = self.controller.visit.relationship_row(section.link, selected)
         except ValueError as exc:
             section.clear(str(exc))
+            self.open_button.configure(state="disabled")
             self.update_open_row()
             return
+        # Keep the keyboard in this pane while its focused Treeview is replaced.
+        focused_index = focused_row = None
+        if section.grid is not None and section.grid.has_keyboard_focus():
+            focused_index = section.grid.selected_index()
+            if focused_index is not None:
+                focused_row = section.grid.rows[focused_index]
+            section.focus_set()
         section.clear("Loading…")
+        section.requested_limit = limit
         section.loading = True
         self.update_open_row()
 
         def complete(result=None, error=None):
             if error is not None:
+                section.requested_limit = None
                 section.clear(str(error))
             else:
                 section.show_result(result, limit)
                 section.grid.bind_event('<<TreeviewSelect>>', self.update_open_row)
                 self.bind_grid_shortcuts(section.grid)
                 self.bind_detail_shortcuts(section.grid)
+            if section.focus_get() is section:
+                if section.grid is not None and section.grid.rows:
+                    if (focused_index is not None and focused_index < len(section.grid.rows)
+                            and section.grid.rows[focused_index] == focused_row):
+                        section.grid.select(focused_index)
+                    section.grid.focus_selection()
+                else:
+                    self.related_list.focus_set()
             self.update_open_row()
             self.related_status()
 

@@ -14,13 +14,15 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Caret-local table suggestions for the Free SQL editor."""
+"""Table and column suggestions for the Free SQL editor."""
 
+from collections import Counter
+from dataclasses import dataclass
 import re
 import tkinter as tk
 from tkinter import ttk
 
-from .ui_sql_syntax import quoted_regions
+from .ui_sql_syntax import SQL_KEYWORDS, quoted_regions
 
 
 __all__ = ['TableCompletion']
@@ -30,6 +32,25 @@ _NAME = r'[^\W\d][\w$]*'
 _TABLE_POSITION = re.compile(
     rf'(?<![\w$])(?:from|join)\s+(?P<token>(?:(?P<schema>{_NAME})\.)?(?P<name>{_NAME})?)\Z',
     re.IGNORECASE)
+_SOURCE = re.compile(rf'(?<![\w$])(?:from|join)\s+({_NAME}(?:\.{_NAME})?)', re.IGNORECASE)
+_ALIAS = re.compile(rf'\s+(?:as\s+)?({_NAME})', re.IGNORECASE)
+_COLUMN_POSITION = re.compile(
+    rf'(?:(?<![\w$])(?:select|distinct|where|on|by|and|or|having)\s+|[,()=<>+*/%-]\s*)'
+    rf'(?:(?P<qualifier>{_NAME}(?:\.{_NAME})?)\.)?(?P<name>{_NAME})?\Z', re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class _Context:
+    start: str
+    end: str
+    qualifier: str
+    prefix: str
+    sources: tuple[tuple[str, str], ...] = ()  # (table name, SQL qualifier) for column suggestions
+
+    @property
+    def lookups(self):
+        # None selects the table catalog. Each table name selects its column list.
+        return tuple(table for table, _ in self.sources) or (None,)
 
 
 def _table_prefix(before):
@@ -42,10 +63,49 @@ def _table_prefix(before):
     return match['token'], (match['schema'] or '').lower(), (match['name'] or '').lower()
 
 
+def _column_prefix(before, after):
+    """Find direct FROM/JOIN sources in a simple SELECT on either side of the caret."""
+    match = _COLUMN_POSITION.search(before)
+    if not match or not (match['qualifier'] or match['name']):
+        return None
+    sql = before + after
+    pieces = []
+    pos = 0
+    for kind, start, end in quoted_regions(sql):
+        if start <= match.start() < end or start < len(before) <= end:
+            return None
+        pieces.extend((sql[pos:start], (' ' if kind == 'comment' else '?') * (end - start)))
+        pos = end
+    code = ''.join(pieces) + sql[pos:]
+    start = code.rfind(';', 0, len(before)) + 1
+    statement = code[start:].split(';', 1)[0]
+    if not re.match(r'\s*select\b', statement, re.I) or len(re.findall(r'\bselect\b', statement, re.I)) != 1:
+        return None
+    qualifier = (match['qualifier'] or '').lower()
+    sources = []
+    for source in _SOURCE.finditer(statement):
+        table = source[1].lower()
+        alias_match = _ALIAS.match(statement, source.end())
+        alias = alias_match[1] if alias_match and alias_match[1].upper() not in SQL_KEYWORDS else None
+        label = alias.lower() if alias else table
+        if not qualifier or qualifier == label or (not alias and qualifier == table.rsplit('.', 1)[-1]):
+            sources.append((table, label))
+    if sources:
+        return (match['name'] or '').lower(), qualifier, tuple(sources)
+
+
+def _column_matches(context, columns):
+    candidates = [(label, name) for table, label in context.sources for name in columns[table]
+                  if name.startswith(context.prefix)]
+    counts = Counter(name for _, name in candidates)
+    return [f'{label}.{name}' if not context.qualifier and counts[name] > 1 else name
+            for label, name in candidates]
+
+
 class TableCompletion(tk.Toplevel):
     """A non-activating suggestion window. Keyboard focus stays in Text."""
 
-    def __init__(self, parent, editor, load, modified_shortcut, report_error):
+    def __init__(self, parent, editor, load, load_columns, modified_shortcut, report_error):
         super().__init__(parent, relief='solid', borderwidth=1, takefocus=False)
         self.withdraw()
         self.overrideredirect(True)
@@ -60,9 +120,12 @@ class TableCompletion(tk.Toplevel):
                 self.tk.call('::tk::unsupported::MacWindowStyle', 'style', self._w, 'help', 'noActivates')
         self.editor = editor
         self.load = load
+        self.load_columns = load_columns
         self.modified_shortcut = modified_shortcut
         self.report_error = report_error
-        self.catalog = self.loading = self.context = self.scheduled = None
+        self.context = self.scheduled = None
+        self.cache = {}
+        self.pending = {}
         self.names = tk.Listbox(self, font=editor.cget('font'), exportselection=False, takefocus=False,
                                 selectmode='browse', activestyle='none', highlightthickness=0)
         self.names.grid(row=0, column=0, sticky='nsew')
@@ -106,7 +169,8 @@ class TableCompletion(tk.Toplevel):
 
     def reset(self):
         self.dismiss()
-        self.catalog = self.loading = None
+        self.cache.clear()
+        self.pending.clear()
 
     def schedule(self, event=None):
         if self.scheduled is not None:
@@ -135,16 +199,23 @@ class TableCompletion(tk.Toplevel):
     def caret_context(self):
         if self.editor.focus_get() is not self.editor or self.editor.tag_ranges('sel'):
             return None
-        prefix = _table_prefix(self.editor.get('1.0', 'insert'))
+        before = self.editor.get('1.0', 'insert')
+        prefix = _table_prefix(before)
+        sources = ()
         if prefix:
-            token, schema, name = prefix
-            tail = self.editor.get('insert', 'insert lineend')
-            suffix = re.match(r'[\w$]*', tail)[0]
-            if not tail[len(suffix):].startswith('.'):
-                start = self.editor.index(f'insert - {len(token)} chars')
-                end = self.editor.index(f'insert + {len(suffix)} chars')
-                return start, end, schema, name
-        return None
+            token, qualifier, name = prefix
+        else:
+            column = _column_prefix(before, self.editor.get('insert', 'end-1c'))
+            if not column:
+                return None
+            token, qualifier, sources = column
+            name = token
+        tail = self.editor.get('insert', 'insert lineend')
+        suffix = re.match(r'[\w$]*', tail)[0]
+        if not tail[len(suffix):].startswith('.'):
+            start = self.editor.index(f'insert - {len(token)} chars')
+            end = self.editor.index(f'insert + {len(suffix)} chars')
+            return _Context(start, end, qualifier, name, sources)
 
     def refresh(self):
         self.scheduled = None
@@ -152,28 +223,45 @@ class TableCompletion(tk.Toplevel):
         if self.context is None:
             self.dismiss()
             return
-        if self.catalog is not None:
-            self.show_matches()
-        elif self.loading is None:
-            request = self.loading = object()
-            self.load(completed=self.loaded, failed=self.failed, current=lambda: self.loading is request)
-
-    def loaded(self, catalog):
-        self.loading = None
-        self.catalog = catalog
-        if self.context is not None and self.context == self.caret_context():
+        missing = [key for key in self.context.lookups if key not in self.cache]
+        if missing:
+            self.withdraw()
+            for key in missing:
+                if key not in self.pending:
+                    self.request(key)
+        else:
             self.show_matches()
 
-    def failed(self, error):
-        self.loading = None
-        if self.context is not None:
-            self.dismiss()
-            self.report_error(f'Table completion unavailable: {error}')
+    def request(self, table):
+        request = self.pending[table] = object()
+
+        def loaded(names):
+            del self.pending[table]
+            self.cache[table] = names
+            if (self.context and table in self.context.lookups
+                    and all(key in self.cache for key in self.context.lookups)
+                    and self.context == self.caret_context()):
+                self.show_matches()
+
+        def failed(error):
+            del self.pending[table]
+            if self.context and table in self.context.lookups:
+                self.dismiss()
+                self.report_error(f'SQL completion unavailable: {error}')
+
+        callbacks = dict(completed=loaded, failed=failed, current=lambda: self.pending.get(table) is request)
+        if table is None:
+            self.load(**callbacks)
+        else:
+            self.load_columns(table, **callbacks)
 
     def show_matches(self):
-        _, _, schema, prefix = self.context
-        matches = [sql for namespace, name, sql in self.catalog
-                   if (not schema or schema == namespace) and name.startswith(prefix)]
+        context = self.context
+        if context.sources:
+            matches = _column_matches(context, self.cache)
+        else:
+            matches = [sql for namespace, name, sql in self.cache[None]
+                       if (not context.qualifier or context.qualifier == namespace) and name.startswith(context.prefix)]
         box = self.editor.bbox('insert')
         if not matches or not box:
             self.dismiss()
@@ -219,11 +307,10 @@ class TableCompletion(tk.Toplevel):
         self.dismiss()
         if context is None or current != context:
             return False
-        start, end, _, _ = context
         sql = self.names.get(self.names.curselection()[0])
         self.editor.edit_separator()
-        self.editor.replace(start, end, sql)
-        self.editor.mark_set('insert', f'{start} + {len(sql)} chars')
+        self.editor.replace(context.start, context.end, sql)
+        self.editor.mark_set('insert', f'{context.start} + {len(sql)} chars')
         self.editor.edit_separator()
         self.editor.see('insert')
         return True

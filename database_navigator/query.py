@@ -22,12 +22,11 @@ import re
 
 from .metadata_models import Table, TableRef
 from .relationships import NavigationLink
-from .sql_lex import quoted_regions
 
 
 __all__ = [
     "Query", "QueryGenerator", "sql_literal", "validate_limit", "parse_table", "column_values", "primary_key_values",
-    "derived_reference", "base_table_for_query", "postgres_identifier", "qualified_table",
+    "postgres_identifier", "qualified_table",
 ]
 
 
@@ -109,41 +108,6 @@ def primary_key_values(key, columns, row):
     if any(value is None for value in values):
         raise ValueError('The selected row has a NULL primary-key value.')
     return values
-
-
-def _editor_table_token(query):
-    """Prefer an explicit override; otherwise infer from the first FROM table.
-
-    This deliberately simple heuristic is not a SQL parser. Complex queries can
-    supply -- derived: table_name. Never insert an annotation or change the SQL.
-    """
-    candidates = list(re.finditer(r"(?:^|[\r\n])[ \t]*(--)[ \t]*derived:([^\r\n]*)",
-                                  query, re.IGNORECASE))
-    if candidates:
-        comments = {start for kind, start, _ in quoted_regions(query) if kind == 'comment'}
-        overrides = [m[2].strip() for m in candidates if m.start(1) in comments]
-        if len(overrides) > 1 or overrides == ['']:
-            raise ValueError("Use exactly one nonempty -- derived: table_name comment.")
-        if overrides:
-            return overrides[0]
-    match = re.search(rf'\bfrom\s+({_TABLE})', query, re.IGNORECASE)
-    if match is None:
-        raise ValueError("Cannot determine the base table. Add a -- derived: table_name comment.")
-    return match[1]
-
-
-def derived_reference(query):
-    return parse_table(_editor_table_token(query))
-
-
-def base_table_for_query(query):
-    """Choose the browsing table without opening a connection or rewriting SQL."""
-    if isinstance(query, Query):
-        if query.table_ref is not None:
-            return qualified_table(query.table_ref.name, query.table_ref.schema)
-        query = query.statement
-    schema, table = derived_reference(query)
-    return qualified_table(table, schema)
 
 
 def sql_literal(value):

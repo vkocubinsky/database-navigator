@@ -26,6 +26,7 @@ class MetadataCache:
     def __init__(self):
         self._lock = Lock()
         self._generation = 0
+        self._attributes = {}
         self._aliases = {}
         self._table_list = {}
         self._tables = {}
@@ -40,6 +41,7 @@ class MetadataCache:
     def reset(self):
         with self._lock:
             self._generation += 1
+            self._attributes.clear()
             self._aliases.clear()
             self._table_list.clear()
             self._tables.clear()
@@ -56,6 +58,9 @@ class MetadataCache:
                 if generation == self._generation:
                     cache[key] = value
         return value
+
+    def source_attributes(self, data_access, oid, generation):
+        return self._read(self._attributes, oid, generation, lambda: data_access.source_attributes(oid))
 
     def list_tables(self, session, generation):
         return self._read(self._table_list, None, generation, session.list_tables)

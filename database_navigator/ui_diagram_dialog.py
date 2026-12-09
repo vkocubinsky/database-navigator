@@ -41,8 +41,9 @@ class DiagramDialog(tk.Toplevel):
         body.pack(fill='both', expand=True)
         ttk.Label(body, text='Direct parents and children only · Arrows point to the parent table',
                   wraplength=560).pack(anchor='w')
-        ttk.Label(body, text='Click an arrow or column mapping to show related rows.',
-                  wraplength=560).pack(anchor='w', pady=(4, 0))
+        self.click_hint = ttk.Label(body, wraplength=560)
+        self.click_hint.pack(anchor='w', pady=(4, 0))
+        self.set_details(False)
         ttk.Label(body, text='Boxes show primary-key columns (PK) and columns used by the shown relationships.',
                   wraplength=560).pack(anchor='w', pady=(4, 10))
         area = ttk.Frame(body)
@@ -76,6 +77,11 @@ class DiagramDialog(tk.Toplevel):
         self.canvas.tag_bind('relationship', '<Leave>', lambda event: self.canvas.configure(cursor=''))
         ttk.Button(body, text='Close', command=self.destroy).pack(anchor='e', pady=(8, 0))
         self.message('Loading relationships…')
+
+    def set_details(self, details):
+        self.details = details
+        self.click_hint.configure(text='Click an arrow or column mapping to highlight the relationship.'
+                                  if details else 'Click an arrow or column mapping to show related rows.')
 
     def message(self, text):
         self.master_identity = None
@@ -138,7 +144,11 @@ class DiagramDialog(tk.Toplevel):
     def _select_link(self, event):
         for tag in self.canvas.gettags('current'):
             if tag.startswith('link:'):
-                self.select(int(tag.removeprefix('link:')))
+                index = int(tag.removeprefix('link:'))
+                if self.details:
+                    self.highlight(index)
+                else:
+                    self.select(index)
                 return
 
     def _card(self, x, y, title, key, *, master=False, minimum_bottom=0):
@@ -237,7 +247,8 @@ class DiagramDialog(tk.Toplevel):
                           master_x + 290, end, master_x + 270, end,
                           arrow='last', width=2, tags=(tag, 'relationship', 'self-loop'))
             loop_bottom = end + 12
-        master_bottom = self._card(master_x, master_top, f'Master table\n{master_title}', self.master_identity,
+        center_label = 'Details table' if self.details else 'Master table'
+        master_bottom = self._card(master_x, master_top, f'{center_label}\n{master_title}', self.master_identity,
                                    master=True, minimum_bottom=loop_bottom)
         child_top = master_bottom + 60
         bottom, child_ports = row('child', child_top)

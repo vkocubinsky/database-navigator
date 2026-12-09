@@ -355,7 +355,30 @@ class PostgreSQLDataAccess:
                 children = _foreign_keys_by_oid(cursor, oid, direction='child')
             return TableDetails(table, tuple(parents), tuple(children))
 
+    def source_attributes(self, oid):
+        """Resolve the column numbers reported by libpq, including system columns."""
+        with self.connection() as connection, connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT n.nspname, c.relname, a.attnum, a.attname
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+                WHERE c.oid = %s AND NOT a.attisdropped
+                """, (oid,))
+            rows = cursor.fetchall()
+        if not rows:
+            raise TableNotFoundError('The source table is no longer available.')
+        schema, table, _, _ = rows[0]
+        return TableRef(schema, table), {number: name for _, _, number, name in rows}
+
     def query(self, sql, limit, parameters=()):
+        columns, rows, _ = self._read_query(sql, limit, parameters, origins=False)
+        return columns, rows
+
+    def query_with_origins(self, sql, limit, parameters=()):
+        return self._read_query(sql, limit, parameters, origins=True)
+
+    def _read_query(self, sql, limit, parameters, *, origins):
         validate_limit(limit)
         # A subquery accepts only row-producing SELECT/WITH/VALUES syntax, excludes
         # transaction/session commands and DML, and applies a server-side row cap.
@@ -366,4 +389,6 @@ class PostgreSQLDataAccess:
         with self.connection() as connection, connection.cursor() as cursor:
             cursor.execute(bounded, parameters or None, prepare=True)
             columns = tuple(item.name for item in cursor.description)
-            return columns, cursor.fetchmany(limit)
+            result = cursor.pgresult
+            sources = tuple((result.ftable(i), result.ftablecol(i)) for i in range(len(columns))) if origins else ()
+            return columns, cursor.fetchmany(limit), sources
