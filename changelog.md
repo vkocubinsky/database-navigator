@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.20.0
+
+- Updated the Sakila browsing screenshot in the README to show the shorter
+  **Row limit** label.
+
 ## 0.19.0
 
 - Shortened the toolbar label to **Row limit**. Hover over the label or the
