@@ -9,10 +9,10 @@ application preferences and custom relationship declarations.
 
 ## Screenshots
 
-The 0.12.0 screenshot shows customers and their rentals with the generated
-relationship query. Version 0.15.0 detects the browsing table automatically.
+Selecting *Academy Dinosaur* shows its eight inventory copies across two stores.
+The SQL beneath the detail rows shows how Navigator found those copies.
 
-![Sakila customers, related rentals, and generated SQL in Database Navigator](images/sakila-browsing.png)
+![Sakila films, inventory copies of the selected film, and the generated SQL](images/sakila-browsing.png)
 
 Each inventory record identifies a film and a store. Rentals refer back to it by inventory ID.
 

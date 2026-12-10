@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.0
+
+- Refreshed the Sakila screenshots in the README. The browsing example shows
+  a film's inventory copies by store and the SQL used to find them. The diagram
+  shows how inventory connects to films, stores, and rentals.
+
 ## 0.17.0
 
 - The diagram button is now **Diagram…** in both panes. The table preference
