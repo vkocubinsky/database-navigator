@@ -26,7 +26,7 @@ import sqlite3
 from .app_paths import DEFAULT_DATABASE
 from .connection_settings import profile_conninfo
 from .metadata_models import Relationship, TableRef
-from .query import postgres_identifier, validate_limit
+from .query import postgres_identifier, qualified_table, validate_limit
 from .storage_models import NavigationDefault, StoredColumn, StoredOrder, StoredRelationship, TableSettings
 
 
@@ -85,7 +85,8 @@ WHERE s.model_id = ?
 def validate_relationship(key: Relationship) -> None:
     """Check PostgreSQL identifier rules for a typed mapping; intrinsic validation lives in metadata."""
     for ref, columns in ((key.child_table, key.child_key), (key.parent_table, key.parent_key)):
-        for name in (ref.schema, ref.name, *columns):
+        qualified_table(ref.name, ref.schema)
+        for name in columns:
             postgres_identifier(name)
         if len(set(columns)) != len(columns):
             raise ValueError('Relationship has duplicate columns.')

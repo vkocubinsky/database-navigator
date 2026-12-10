@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.16.0
+
+- The status bar identifies SQL syntax errors, unknown columns, and other query
+  failures. For syntax errors and unknown columns, the message area shows the
+  PostgreSQL explanation, including any detail or hint.
+- If a query omits columns needed to browse relationships, the message area
+  lists the columns to add. This replaces the Free SQL popover. If no result
+  column can be traced to a table, the status bar shows **Error: No source
+  table**. In both cases, the master rows stay visible.
+- Error details stay available beneath newer feedback and return with their
+  query when you use **Back** or **Forward**. Long messages wrap and scroll.
+  In both the status bar and the message area, the `Error:` prefix appears
+  in red and adapts to light and dark themes.
+- Opening tables, following relationships, and declaring custom relationships
+  now support schema-qualified tables named with PostgreSQL keywords, such as
+  `public.case`.
+
 ## 0.15.0
 
 - Free SQL completes column names from tables and views in simple `FROM` and

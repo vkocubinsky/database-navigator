@@ -587,8 +587,7 @@ class _PostgresSession:
             raise ValueError('Enter a table name without NUL.')
         name = qualified_table(table, schema or None)
         ref = self.data_access.resolve(name)
-        postgres_identifier(ref.schema)
-        postgres_identifier(ref.name)
+        qualified_table(ref.name, ref.schema)
         table = self.table(ref)
         return ref.schema, ref.name, tuple(column.name for column in table.columns)
 
@@ -642,8 +641,7 @@ class _PostgresSession:
         return options
 
     def table_query(self, ref, limit, options):
-        postgres_identifier(ref.schema)
-        postgres_identifier(ref.name)
+        qualified_table(ref.name, ref.schema)
         table = self.metadata.table(self.data_access, ref, self.metadata.generation)
         selected, order = self._table_options(ref, options)
         return QueryGenerator().query_for_table(table, columns=selected, order=order, limit=limit)

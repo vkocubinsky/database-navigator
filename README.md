@@ -189,11 +189,15 @@ Navigator browses relationships for the first result column that PostgreSQL
 can trace to a table. In a join, put a column from the table you want to browse
 first. Column aliases are fine. To browse details, include every column of
 that table used in a parent or child relationship. If any are missing, the
-master rows stay visible and **Send** opens a popover listing the columns
-to add. Editing or pressing Escape closes it. Click **Show missing columns**
-beside Free SQL to reopen it, or focus the control and press Space or Enter. This
-requirement applies in both directions, even when the list is filtered.
-Expression-only queries display their results without a relationship table.
+master rows stay visible and the message area lists the columns to add.
+The status bar shows **Error: Missing column**.
+This requirement applies in both directions, even when the list is filtered.
+If rows are returned and every result column is an expression, the rows stay
+visible and the status bar shows **Error: No source table**. Include a column
+directly from the table you want to browse.
+
+If a query fails, the status bar shows **Error: SQL syntax**, **Error: Unknown column**,
+or **Error: Query failed**. The message area above it gives the explanation.
 
 Generated PostgreSQL SQL requires unquoted lowercase identifiers. **Open row**
 requires a declared primary key; views can have custom relationships but cannot

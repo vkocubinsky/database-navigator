@@ -35,7 +35,6 @@ from .ui_order_dialog import OrderDialog
 from .ui_relationship_dialog import RelationshipDialog
 from .ui_diagram_dialog import DiagramDialog
 from .ui_table_dialog import TableDialog
-from .ui_missing_columns import MissingColumnsPopover
 from .ui_sql_completion import TableCompletion
 from .ui_sql_syntax import SqlEditor
 
@@ -50,6 +49,53 @@ def _show_detail_message(parent, message):
     label = ttk.Label(parent, text=message, anchor='w', justify='left', width=1, wraplength=440)
     label.pack(fill='x', pady=5)
     label.bind('<Configure>', lambda event: label.configure(wraplength=max(1, event.width - 4)))
+
+
+class MessageArea(ttk.Frame):
+    """Show short messages on one line and keep long explanations scrollable."""
+
+    def __init__(self, parent, status):
+        super().__init__(parent)
+        self.status = status
+        style = ttk.Style(self)
+        self.text = tk.Text(self, width=1, height=1, wrap='word', font='TkDefaultFont',
+                            background=style.lookup('TFrame', 'background'),
+                            foreground=style.lookup('TLabel', 'foreground'),
+                            borderwidth=0, highlightthickness=0, padx=0, pady=0,
+                            state='disabled', takefocus=False, exportselection=False)
+        self.scroll = ttk.Scrollbar(self, orient='vertical', command=self.text.yview)
+        self.text.configure(yscrollcommand=self.scroll.set)
+        self.text.pack(side='left', fill='x', expand=True)
+        self.text.bind('<Configure>', self.fit_height)
+        self.display([status.get()])
+
+    def display(self, messages):
+        message = '\n'.join(messages)
+        self.status.set(message)
+        if self.text.get('1.0', 'end-1c') == message:
+            return
+        self.text.configure(state='normal')
+        self.text.replace('1.0', 'end', message)
+        line = 1
+        for part in messages:
+            if part.startswith('Error:'):
+                self.text.tag_add('error_prefix', f'{line}.0', f'{line}.5')
+            line += part.count('\n') + 1
+        self.text.configure(state='disabled')
+        self.text.yview_moveto(0)
+        self.fit_height()
+
+    def fit_height(self, event=None):
+        if self.text.winfo_width() <= 1:
+            return
+        lines = self.text.count('1.0', 'end', 'displaylines', return_ints=True)
+        height = max(1, min(lines, 4))
+        if int(self.text.cget('height')) != height:
+            self.text.configure(height=height)
+        if lines > height:
+            self.scroll.pack(side='right', fill='y')
+        else:
+            self.scroll.pack_forget()
 
 
 class RelatedContent(ttk.Frame):
@@ -180,15 +226,26 @@ class Navigator(ttk.Frame):
         self.limit_box.bind("<FocusOut>", self.change_limit)
         ttk.Label(tool_controls, text="Row limit (each table)").pack(side="right")
         _wrap_control_groups(toolbar, browsing_controls, tool_controls, align='w')
+        status_bar = ttk.Frame(self)
+        status_bar.pack(side='bottom', fill='x')
         self.connection_bar = ttk.Label(
-            self, text=f"Database: {navigation.database_name or 'Unknown'}    |    Model: {self.model or 'None'}",
+            status_bar, text=f"Database: {navigation.database_name or 'Unknown'}    |    Model: {self.model or 'None'}",
             anchor='w', padding=(0, 3))
-        self.connection_bar.pack(side='bottom', fill='x')
+        self.connection_bar.pack(side='left', fill='x', expand=True)
+        self.missing_columns_message = ''
+        self._status_error = ''
+        self.error_status = ttk.Frame(status_bar)
+        self.error_prefix = ttk.Label(self.error_status, text='Error: ', padding=0, takefocus=False)
+        self.error_prefix.pack(side='left')
+        self.error_label = ttk.Label(self.error_status, padding=0, takefocus=False)
+        self.error_label.pack(side='left')
         ttk.Separator(self).pack(side='bottom', fill='x', pady=(4, 0))
         self.status = tk.StringVar(value=self._stage)
-        message = ttk.Label(self, textvariable=self.status, anchor='w', justify='left', width=1)
-        message.pack(side='bottom', fill='x', pady=(6, 0))
-        message.bind('<Configure>', lambda event: message.configure(wraplength=max(1, event.width)))
+        self.message_area = MessageArea(self, self.status)
+        self.message_area.pack(side='bottom', fill='x', pady=(6, 0))
+        self.update_error_color()
+        for event in ('<<ThemeChanged>>', '<<LightAqua>>', '<<DarkAqua>>'):
+            self.error_prefix.bind(event, self.update_error_color)
 
         panes = self.main_panes = ttk.Panedwindow(self, orient="horizontal")
         panes.pack(fill="both", expand=True)
@@ -207,16 +264,12 @@ class Navigator(ttk.Frame):
         self.send_button.pack(side="right", padx=(0, 16))
         self.choose_table_button = ttk.Button(query_header, text='From table…', width=-1, command=self.choose_table)
         self.choose_table_button.pack(side='right', padx=(0, 6))
-        query_caption = ttk.Frame(query_header)
-        query_caption.pack(side='left', fill='x', expand=True)
-        title = ttk.Label(query_caption, text="Free SQL", font=("TkDefaultFont", 12, "bold"))
-        title.pack(side='left')
+        ttk.Label(query_header, text="Free SQL", font=("TkDefaultFont", 12, "bold")).pack(side='left')
         editor_frame = ttk.Frame(query_pane)
         editor_frame.pack(fill="both", expand=True)
         self._editor_font = font.nametofont('TkFixedFont', root=root).copy()
         self._editor_font.configure(size=self._editor_font.actual('size') + 2)
         self.editor = SqlEditor(editor_frame, height=8, width=1, wrap="none", undo=True, font=self._editor_font)
-        self.key_notice = MissingColumnsPopover(self, query_caption, title, self.editor)
         editor_y = ttk.Scrollbar(editor_frame, orient="vertical", command=self.editor.yview)
         editor_x = ttk.Scrollbar(editor_frame, orient="horizontal", command=self.editor.xview)
         self.editor.configure(yscrollcommand=editor_y.set, xscrollcommand=editor_x.set)
@@ -469,7 +522,6 @@ class Navigator(ttk.Frame):
 
     def editor_modified(self, event=None):
         if self.editor.edit_modified():
-            self.key_notice.dismiss()
             self._editor_revision += 1
             self.editor.edit_modified(False)
             self.editor.schedule_highlight()
@@ -595,7 +647,13 @@ class Navigator(ttk.Frame):
         text = self._status_text
         if self._open_row_feedback and self._open_row_reason:
             text = f'Open row: {self._open_row_reason}'
-        self.status.set(f'{text} {self._startup_save_error}' if self._startup_save_error else text)
+        error = self._status_error
+        messages = [text] if text != error else []
+        if self._startup_save_error:
+            messages.append(self._startup_save_error)
+        if error:
+            messages.append(error)
+        self.message_area.display(messages)
 
     def _poll(self):
         self.controller.poll()
@@ -749,7 +807,7 @@ class Navigator(ttk.Frame):
                                   failed=lambda exc: self._set_stage(f'Error: {exc}'))
 
     def _row_unavailable_reason(self, section, selected):
-        if self.key_notice.message:
+        if self.missing_columns_message:
             return 'The master query is missing relationship columns.'
         if section is None:
             return 'Select a linked table first.'
@@ -972,7 +1030,9 @@ class Navigator(ttk.Frame):
         self.completion.dismiss()
         self.controller.begin_visit()
         self._last_selection = None
-        self.key_notice.set_message('')
+        self.missing_columns_message = ''
+        self._status_error = ''
+        self.error_status.pack_forget()
         self.clear_sections()
         self.links = []
         self._links_ready = False
@@ -997,14 +1057,20 @@ class Navigator(ttk.Frame):
 
         def metadata_ready(links):
             if visit.source_table is None:
-                self._relationship_error = 'No source table could be identified for relationship browsing.'
+                self._relationship_error = ('Error: No source table could be identified from the result columns. '
+                                            'Include a column directly from the table you want to browse.')
+                self.set_error_status('No source table', self._relationship_error)
                 self.clear_sections()
                 ttk.Label(self.sections, text=self._relationship_error, wraplength=440).pack(anchor='w')
-                self._set_stage(self._relationship_error)
+                self._set_stage(self._relationship_error, timed=False)
                 self.update_diagram(self._relationship_error)
                 return
             self.related_list.heading('relationship', text=f'Relationships for {visit.source_table.display_table}')
-            self.key_notice.set_message(visit.relationship_key_hint())
+            if hint := visit.relationship_key_hint():
+                count = len(visit.rows)
+                summary = f"{count} master {'row' if count == 1 else 'rows'} fetched ({visit.master_fetch_seconds:.1f}s)."
+                self.missing_columns_message = f'Error: {hint} {summary}'
+                self.set_error_status('Missing column', self.missing_columns_message)
             self.links = links
             self._links_ready = True
             self.clear_sections()
@@ -1017,8 +1083,6 @@ class Navigator(ttk.Frame):
                 self.related_list.focus(candidate)
                 self.related_list.see(candidate)
             self.select_related()
-            if remember_sql and editor_revision == self._editor_revision and not self.editor.edit_modified():
-                self.key_notice.show()
 
         def rows_ready(result):
             self.results.show(*result)
@@ -1036,7 +1100,10 @@ class Navigator(ttk.Frame):
                     self.results.focus_set()
 
         def query_failed(exc):
-            self._set_stage(f'Error: {exc}')
+            labels = {'42601': 'SQL syntax', '42703': 'Unknown column'}
+            message = f'Error: {exc}'
+            self.set_error_status(labels.get(visit.error_sqlstate, 'Query failed'), message)
+            self._set_stage(message, timed=False)
             self.update_diagram(f'Query failed: {exc}')
 
         self.controller.load_visit(
@@ -1073,7 +1140,7 @@ class Navigator(ttk.Frame):
         section = self.related_content
         if section is not None:
             self.open_row_button.configure(state='disabled')
-            selected = self.results.selected_index() is not None and self.rows and not self.key_notice.message
+            selected = self.results.selected_index() is not None and self.rows and not self.missing_columns_message
             self.open_button.configure(state="normal" if selected else "disabled")
             self.load_related(section)
         self.related_status(reset_timer=True)
@@ -1135,7 +1202,6 @@ class Navigator(ttk.Frame):
             return
         if event is not None and index is not None:
             self.save_navigation_default(self.links[index])
-        self.key_notice.dismiss()
         self.clear_content()
         self.related_index = index
         self.update_diagram()
@@ -1143,12 +1209,12 @@ class Navigator(ttk.Frame):
             self.related_content = RelatedContent(self.sections, self.links[index])
             self.detail_title.configure(text=f'Table: {self.links[index].display_table}')
             self.related_content.pack(fill="both", expand=True)
-            if not self.key_notice.message:
+            if not self.missing_columns_message:
                 self.load_primary_key(self.related_content)
             if self.model:
                 self.columns_button.configure(state='normal')
                 self.order_button.configure(state='normal')
-        elif self.key_notice.message:
+        elif self.missing_columns_message:
             _show_detail_message(self.sections, MISSING_KEYS_DETAIL)
         else:
             message = "Select a linked table." if self.links else "No related tables found."
@@ -1157,13 +1223,27 @@ class Navigator(ttk.Frame):
             _show_detail_message(self.sections, message)
         self.select_row()
 
+    def update_error_color(self, event=None):
+        background = ttk.Style(self).lookup('TLabel', 'background')
+        red, green, blue = self.error_label.winfo_rgb(background)
+        dark = 0.299 * red + 0.587 * green + 0.114 * blue < 32768
+        color = '#ffb4ab' if dark else '#9c1c25'
+        self.error_prefix.configure(foreground=color)
+        self.message_area.text.tag_configure('error_prefix', foreground=color)
+        self.message_area.text.tag_raise('sel')
+
+    def set_error_status(self, label, message):
+        self._status_error = message
+        self.error_label.configure(text=label)
+        self.error_status.pack(side='right', before=self.connection_bar)
+
     def related_status(self, *, reset_timer=False):
+        if self.missing_columns_message:
+            self._set_stage(self.missing_columns_message, timed=False)
+            return
         section = self.related_content
         count = len(self.rows)
         master = f"{count} master {'row' if count == 1 else 'rows'} fetched"
-        if self.key_notice.message:
-            self._set_stage(f"{master} ({self.controller.visit.master_fetch_seconds:.1f}s).", timed=False)
-            return
         loading = section is not None and section.loading
         if loading:
             text = f"Loading linked table {section.link.display_table}…"
@@ -1184,7 +1264,7 @@ class Navigator(ttk.Frame):
     def load_related(self, section):
         self.show_generated_sql()
         section.requested_limit = None
-        if self.key_notice.message:
+        if self.missing_columns_message:
             section.clear(MISSING_KEYS_DETAIL)
             self.update_open_row()
             return

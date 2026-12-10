@@ -48,17 +48,18 @@ variadic verbose when where window with
 '''.split())
 
 
-def postgres_identifier(name):
-    """Generate bare identifiers only; never silently fold case or splice SQL."""
+def postgres_identifier(name, *, after_dot=False):
+    """Validate an unquoted identifier. PostgreSQL allows keywords after a dot."""
     if (not isinstance(name, str) or not re.fullmatch(r'[a-z_][a-z0-9_$]*', name)
-            or name in _POSTGRES_QUOTED_NAMES):
+            or (not after_dot and name in _POSTGRES_QUOTED_NAMES)):
         raise ValueError(f"Generated PostgreSQL SQL requires an unquoted lowercase identifier: {name!r}.")
     return name
 
 
 def qualified_table(table, schema=None):
-    return (f'{postgres_identifier(schema)}.{postgres_identifier(table)}'
-            if schema is not None else postgres_identifier(table))
+    if schema is None:
+        return postgres_identifier(table)
+    return f'{postgres_identifier(schema)}.{postgres_identifier(table, after_dot=True)}'
 
 
 @dataclass(frozen=True)

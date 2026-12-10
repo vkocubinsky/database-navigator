@@ -107,6 +107,10 @@ class TableNotFoundError(LookupError):
 class PostgreSQLError(RuntimeError):
     """A PostgreSQL error safe to display without connection credentials."""
 
+    def __init__(self, *args, sqlstate=None):
+        super().__init__(*args)
+        self.sqlstate = sqlstate
+
 
 _READ_OPTIONS = "-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=2000"
 
@@ -379,6 +383,8 @@ class PostgreSQLDataAccess:
         return self._read_query(sql, limit, parameters, origins=True)
 
     def _read_query(self, sql, limit, parameters, *, origins):
+        from psycopg.errors import SyntaxError as PostgreSQLSyntaxError, UndefinedColumn
+
         validate_limit(limit)
         # A subquery accepts only row-producing SELECT/WITH/VALUES syntax, excludes
         # transaction/session commands and DML, and applies a server-side row cap.
@@ -387,7 +393,16 @@ class PostgreSQLDataAccess:
         sql = without_query_terminator(sql)
         bounded = f"SELECT * FROM (\n{sql}\n) AS navigator_result LIMIT {limit}"
         with self.connection() as connection, connection.cursor() as cursor:
-            cursor.execute(bounded, parameters or None, prepare=True)
+            try:
+                cursor.execute(bounded, parameters or None, prepare=True)
+            except (PostgreSQLSyntaxError, UndefinedColumn) as exc:
+                diag = exc.diag
+                lines = [diag.message_primary or f"PostgreSQL query failed ({type(exc).__name__})."]
+                if diag.message_detail:
+                    lines.append(f"DETAIL: {diag.message_detail}")
+                if diag.message_hint:
+                    lines.append(f"HINT: {diag.message_hint}")
+                raise PostgreSQLError('\n'.join(lines), sqlstate=exc.sqlstate) from None
             columns = tuple(item.name for item in cursor.description)
             result = cursor.pgresult
             sources = tuple((result.ftable(i), result.ftablecol(i)) for i in range(len(columns))) if origins else ()

@@ -333,6 +333,7 @@ class NavigationController:
 
         def failed(exc):
             visit.error = str(exc)
+            visit.error_sqlstate = getattr(exc, 'sqlstate', None)
             query_failed(exc)
 
         def sent(outcome):
@@ -344,7 +345,7 @@ class NavigationController:
 
         if visit.rows is not None:
             loaded_rows((visit.columns, visit.rows, visit.origins))
-        elif visit.error:
+        elif visit.error is not None:
             query_failed(visit.error)
         else:
             status('Executing query…')

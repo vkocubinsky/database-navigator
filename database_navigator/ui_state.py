@@ -75,6 +75,7 @@ class Visit:
     source_table: TableRef | None = None
     source_columns: tuple[str | None, ...] = ()
     master_fetch_seconds: float = 0.0
+    error_sqlstate: str | None = None
 
     def relationship_row(self, link, index):
         """Read only direct source columns, by position regardless of their output labels."""
