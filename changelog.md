@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.19.0
+
+- Shortened the toolbar label to **Row limit**. Hover over the label or the
+  number field to see that the limit applies to each table.
+
 ## 0.18.0
 
 - Refreshed the Sakila screenshots in the README. The browsing example shows

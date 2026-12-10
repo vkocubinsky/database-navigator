@@ -228,7 +228,9 @@ class Navigator(ttk.Frame):
         self.limit_box.pack(side="right", padx=8)
         self.limit_box.bind("<Return>", self.change_limit)
         self.limit_box.bind("<FocusOut>", self.change_limit)
-        ttk.Label(tool_controls, text="Row limit (each table)").pack(side="right")
+        limit_label = ttk.Label(tool_controls, text="Row limit")
+        limit_label.pack(side="right")
+        self._bind_limit_hint(limit_label)
         _wrap_control_groups(toolbar, browsing_controls, tool_controls, align='w')
         status_bar = ttk.Frame(self)
         status_bar.pack(side='bottom', fill='x')
@@ -737,6 +739,35 @@ class Navigator(ttk.Frame):
             self.after_cancel(self._poll_id)
             self.controller.close()
         super().destroy()
+
+    def _bind_limit_hint(self, label):
+        hint = ttk.Label(self, text='Maximum rows fetched from each table.',
+                         padding=(6, 3), relief='solid', borderwidth=1, takefocus=False)
+        timer = None
+
+        def show():
+            nonlocal timer
+            timer = None
+            hint.place(in_=self.limit_box, relx=1, rely=1, y=2, anchor='ne')
+            hint.lift()
+
+        def hide(event):
+            nonlocal timer
+            if timer is not None:
+                self.after_cancel(timer)
+                timer = None
+            if hint.winfo_exists():
+                hint.place_forget()
+
+        def schedule(event):
+            nonlocal timer
+            hide(event)
+            timer = self.after(500, show)
+
+        for widget in (label, self.limit_box):
+            widget.bind('<Enter>', schedule, add=True)
+            for event in ('<Leave>', '<ButtonPress>', '<KeyPress>', '<Unmap>', '<Destroy>'):
+                widget.bind(event, hide, add=True)
 
     def row_limit(self):
         try:
