@@ -30,6 +30,7 @@ class MetadataCache:
         self._aliases = {}
         self._table_list = {}
         self._tables = {}
+        self._descriptions = {}
         self._details = {}
         self._declarations = {}
 
@@ -45,6 +46,7 @@ class MetadataCache:
             self._aliases.clear()
             self._table_list.clear()
             self._tables.clear()
+            self._descriptions.clear()
             self._details.clear()
             self._declarations.clear()
 
@@ -86,3 +88,6 @@ class MetadataCache:
             if generation == self._generation:
                 self._tables[key] = details.table
         return details
+
+    def description(self, data_access, table, generation):
+        return self._read(self._descriptions, table.ref, generation, lambda: data_access.describe(table))

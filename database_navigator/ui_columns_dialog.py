@@ -31,7 +31,7 @@ class ColumnsDialog(tk.Toplevel):
         saved = tuple(name for name in selected or () if name in columns)
         self.selection_order = saved + tuple(name for name in columns if name not in saved)
         self.saving = False
-        self.title(f'Columns — {link.display_table}')
+        self.title(f'Choose columns — {link.display_table}')
         self.transient(parent.winfo_toplevel())
         self.geometry('560x480')
         self.minsize(460, 350)

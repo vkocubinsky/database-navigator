@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.17.0
+
+- The diagram button is now **Diagram…** in both panes. The table preference
+  buttons in Details and Model are now **Sort…** and **Columns…**.
+- **Inspect…** or **i** opens the selected master or detail row in a separate
+  window. Filter by column name and copy full values while browsing other rows.
+- **Describe…** in Master and Details shows column types and defaults, all indexes,
+  constraints, foreign keys, and tables that reference the selected table.
+  Select a definition to copy it, or use **Reset cache** to refresh the metadata.
+
 ## 0.16.0
 
 - The status bar identifies SQL syntax errors, unknown columns, and other query

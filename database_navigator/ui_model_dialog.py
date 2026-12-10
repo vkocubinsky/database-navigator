@@ -105,8 +105,8 @@ class ModelDialog(tk.Toplevel):
         self.items.bind('<<ListboxSelect>>', self.show)
         self.tabs.bind('<<NotebookTabChanged>>', self.load_selected_links)
         self.edit_buttons = []
-        for label, name in (('Choose columns…', 'columns'), ('Set sort order…', 'order_by')):
-            button = ttk.Button(self.details, text=label,
+        for label, name in (('Columns…', 'columns'), ('Sort…', 'order_by')):
+            button = ttk.Button(self.details, text=label, width=-1,
                                 command=lambda n=name: edit(self, self.selected_table(), n))
             self.bind_detail_scrolling(button)
             self.edit_buttons.append(button)

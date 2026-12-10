@@ -21,7 +21,8 @@ import re
 from typing import Literal
 
 from .connection_settings import profile_conninfo
-from .metadata_models import Column, Relationship, Table, TableDetails, TableRef, TableSummary
+from .metadata_models import (Column, ConstraintDefinition, DescribedColumn, IndexDefinition, Relationship,
+                              Table, TableDescription, TableDetails, TableRef, TableSummary)
 from .query import sql_literal, validate_limit
 
 
@@ -328,17 +329,7 @@ class PostgreSQLDataAccess:
     @staticmethod
     def _table_with_oid(connection, ref: TableRef) -> tuple[Table, int]:
         with connection.cursor() as cursor:
-            cursor.execute('''
-                SELECT c.oid, c.relkind
-                FROM pg_catalog.pg_class c
-                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                WHERE n.nspname = %s AND c.relname = %s
-                  AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
-            ''', (ref.schema, ref.name))
-            found = cursor.fetchone()
-            if found is None:
-                raise TableNotFoundError(f'Table not found: {ref.schema}.{ref.name}')
-            oid, kind = found
+            oid, kind = PostgreSQLDataAccess._relation(cursor, ref)
             cursor.execute('''
                 SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),
                        NOT a.attnotnull
@@ -350,6 +341,74 @@ class PostgreSQLDataAccess:
             primary = postgres_primary_key(connection, ref.name, ref.schema)
         table_kind = {'v': 'view', 'm': 'materialized_view'}.get(kind, 'table')
         return Table(ref, columns, primary, table_kind), oid
+
+    @staticmethod
+    def _relation(cursor, ref):
+        cursor.execute('''
+            SELECT c.oid, c.relkind
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s AND c.relname = %s
+              AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
+        ''', (ref.schema, ref.name))
+        found = cursor.fetchone()
+        if found is None:
+            raise TableNotFoundError(f'Table not found: {ref.schema}.{ref.name}')
+        return found
+
+    def describe(self, table: Table) -> TableDescription:
+        """Read the additional definitions for an already resolved table snapshot."""
+        ref = table.ref
+        with self.connection() as connection, connection.cursor() as cursor:
+            oid, _ = self._relation(cursor, ref)
+            cursor.execute('''
+                SELECT a.attname,
+                       pg_catalog.quote_ident(ns.nspname) || '.' || pg_catalog.quote_ident(coll.collname),
+                       pg_catalog.pg_get_expr(d.adbin, d.adrelid),
+                       pg_catalog.to_jsonb(a)->>'attidentity', pg_catalog.to_jsonb(a)->>'attgenerated'
+                FROM pg_catalog.pg_attribute a
+                LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation
+                LEFT JOIN pg_catalog.pg_namespace ns ON ns.oid = coll.collnamespace
+                LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                WHERE a.attrelid = %s AND a.attnum > 0 AND NOT a.attisdropped
+                ORDER BY a.attnum
+            ''', (oid,))
+            attributes = cursor.fetchall()
+            if tuple(row[0] for row in attributes) != tuple(column.name for column in table.columns):
+                raise PostgreSQLError('Table columns changed. Reset cache to reload the description.')
+            columns = tuple(DescribedColumn(column, collation, default, identity or '', generated or '')
+                            for column, (_, collation, default, identity, generated)
+                            in zip(table.columns, attributes, strict=True))
+
+            cursor.execute('''
+                SELECT idx.relname, am.amname, i.indisunique, con.conname, con.contype, i.indisvalid,
+                       pg_catalog.pg_get_indexdef(i.indexrelid)
+                FROM pg_catalog.pg_index i
+                JOIN pg_catalog.pg_class idx ON idx.oid = i.indexrelid
+                JOIN pg_catalog.pg_am am ON am.oid = idx.relam
+                LEFT JOIN pg_catalog.pg_constraint con
+                  ON con.conindid = i.indexrelid AND con.conrelid = i.indrelid
+                 AND con.contype IN ('p', 'u', 'x')
+                WHERE i.indrelid = %s
+                ORDER BY i.indisprimary DESC, idx.relname
+            ''', (oid,))
+            indexes = tuple(IndexDefinition(*row) for row in cursor.fetchall())
+            cursor.execute('''
+                SELECT con.conname, con.contype, ns.nspname, rel.relname,
+                       parent_ns.nspname, parent.relname, pg_catalog.pg_get_constraintdef(con.oid)
+                FROM pg_catalog.pg_constraint con
+                JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+                JOIN pg_catalog.pg_namespace ns ON ns.oid = rel.relnamespace
+                LEFT JOIN pg_catalog.pg_class parent ON parent.oid = con.confrelid
+                LEFT JOIN pg_catalog.pg_namespace parent_ns ON parent_ns.oid = parent.relnamespace
+                WHERE con.conrelid = %s OR (con.contype = 'f' AND con.confrelid = %s)
+                ORDER BY ns.nspname, rel.relname, con.conname, con.oid
+            ''', (oid, oid))
+            constraints = tuple(
+                ConstraintDefinition(name, kind, TableRef(schema, name_of_table),
+                                     TableRef(parent_schema, parent) if parent is not None else None, definition)
+                for name, kind, schema, name_of_table, parent_schema, parent, definition in cursor.fetchall())
+        return TableDescription(table, columns, indexes, constraints)
 
     def details(self, ref: TableRef) -> TableDetails:
         with self.connection() as connection:

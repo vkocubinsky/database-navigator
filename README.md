@@ -176,10 +176,16 @@ related data into the master view; **Back** and **Forward** navigate history.
 - **Model…** shows the model’s default row limit, saved startup SQL, custom relationships, and connection profiles.
   The current profile is marked **Current**. Select a profile and click **Connect…**
   to review it before switching. **Manage relationships…** opens the relationship editor.
-- **View diagram** in Master rows shows the master table’s direct relationships.
+- **Diagram…** in Master rows shows the master table’s direct relationships.
   In Details, the same button centers the diagram on the selected linked table,
   even when there are no detail rows. The window title identifies the table.
-- **Choose columns…** and **Set sort order…** customize related-table queries for a model.
+- **Inspect…** in the Master rows header or beside **Open row** in Details shows
+  the selected row vertically. Both result grids also support **i**. Filter by
+  column name and copy the full value. The inspected row stays visible while you browse.
+- **Describe…** in either pane shows the source or linked table's columns, indexes,
+  constraints, foreign keys, and incoming references. Select a row to read or copy
+  its definition. **Reset cache** refreshes the table description.
+- **Columns…** and **Sort…** customize related-table queries for a model.
 - **Generated SQL** is always visible below the detail rows. It shows the current
   related query, including the selected columns and sort order. Drag the divider
   to resize the preview.

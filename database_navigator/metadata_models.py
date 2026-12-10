@@ -20,7 +20,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 
-__all__ = ["TableRef", "TableSummary", "Column", "Table", "Relationship", "TableDetails"]
+__all__ = ["TableRef", "TableSummary", "Column", "Table", "Relationship", "TableDetails",
+           "DescribedColumn", "IndexDefinition", "ConstraintDefinition", "TableDescription"]
 
 
 def _identifier(name):
@@ -118,3 +119,40 @@ class TableDetails:
     table: Table
     parent_relationships: tuple[Relationship, ...] = ()
     child_relationships: tuple[Relationship, ...] = ()
+
+
+@dataclass(frozen=True)
+class DescribedColumn:
+    column: Column
+    collation: str | None
+    default: str | None
+    identity: str
+    generated: str
+
+
+@dataclass(frozen=True)
+class IndexDefinition:
+    name: str
+    method: str
+    unique: bool
+    constraint: str | None
+    constraint_type: str | None
+    valid: bool
+    definition: str
+
+
+@dataclass(frozen=True)
+class ConstraintDefinition:
+    name: str
+    kind: str
+    table: TableRef
+    referenced_table: TableRef | None
+    definition: str
+
+
+@dataclass(frozen=True)
+class TableDescription:
+    table: Table
+    columns: tuple[DescribedColumn, ...]
+    indexes: tuple[IndexDefinition, ...]
+    constraints: tuple[ConstraintDefinition, ...]

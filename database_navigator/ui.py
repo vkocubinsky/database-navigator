@@ -34,6 +34,8 @@ from .ui_columns_dialog import ColumnsDialog
 from .ui_order_dialog import OrderDialog
 from .ui_relationship_dialog import RelationshipDialog
 from .ui_diagram_dialog import DiagramDialog
+from .ui_describe_dialog import DescribeDialog
+from .ui_inspect_dialog import InspectDialog
 from .ui_table_dialog import TableDialog
 from .ui_sql_completion import TableCompletion
 from .ui_sql_syntax import SqlEditor
@@ -170,6 +172,8 @@ class Navigator(ttk.Frame):
         self.relationship_dialog = None
         self.help_dialog = None
         self.diagram_dialog = None
+        self.describe_dialog = None
+        self.inspect_dialog = None
         self._links_ready = False
         self._relationship_error = None
         self._startup_save_error = None
@@ -293,9 +297,17 @@ class Navigator(ttk.Frame):
         master.add(rows_pane, weight=1)
         rows_header = ttk.Frame(rows_pane)
         rows_header.pack(fill="x", pady=(8, 0))
-        ttk.Label(rows_header, text="Master rows", font=("TkDefaultFont", 12, "bold")).pack(side="left")
-        self.diagram_button = ttk.Button(rows_header, text="View diagram", state="disabled", command=self.show_diagram)
+        rows_label = ttk.Label(rows_header, text="Master rows", font=("TkDefaultFont", 12, "bold"))
+        row_actions = ttk.Frame(rows_header)
+        self.diagram_button = ttk.Button(row_actions, text="Diagram…", width=-1, state="disabled", command=self.show_diagram)
         self.diagram_button.pack(side="right", padx=(0, 16))
+        self.describe_button = ttk.Button(row_actions, text='Describe…', width=-1, state='disabled',
+                                          command=self.show_description)
+        self.describe_button.pack(side='right', padx=(0, 6))
+        self.inspect_button = ttk.Button(row_actions, text='Inspect…', width=-1, state='disabled',
+                                         command=self.inspect_row)
+        self.inspect_button.pack(side='right', padx=(0, 6))
+        _wrap_control_groups(rows_header, rows_label, row_actions, align='w')
         self.results = DataTable(rows_pane, height=20)
         self.results.pack(fill="both", expand=True, pady=(8, 0))
         self.results.bind_event("<<TreeviewSelect>>", self.select_row)
@@ -328,17 +340,23 @@ class Navigator(ttk.Frame):
         self.open_row_button = ttk.Button(open_controls, text='Open row', state='disabled',
                                           command=self.open_row)
         self.open_row_button.pack(side='right', padx=(6, 0))
+        self.detail_inspect_button = ttk.Button(open_controls, text='Inspect…', width=-1, state='disabled',
+                                                command=lambda: self.inspect_row(details=True))
+        self.detail_inspect_button.pack(side='right', padx=(6, 0))
         self.open_row_button.bind('<Enter>', lambda event: self.show_open_row_feedback('hover'))
         self.open_row_button.bind('<Leave>', lambda event: self.show_open_row_feedback(None))
-        self.columns_button = ttk.Button(query_controls, text='Choose columns…', state='disabled',
+        self.columns_button = ttk.Button(query_controls, text='Columns…', width=-1, state='disabled',
                                          command=lambda: self.edit_property('columns'))
         self.columns_button.pack(side='right', padx=(6, 0))
-        self.order_button = ttk.Button(query_controls, text='Set sort order…', state='disabled',
+        self.order_button = ttk.Button(query_controls, text='Sort…', width=-1, state='disabled',
                                        command=lambda: self.edit_property('order_by'))
         self.order_button.pack(side='right', padx=(6, 0))
-        self.detail_diagram_button = ttk.Button(query_controls, text='View diagram', state='disabled',
+        self.detail_diagram_button = ttk.Button(query_controls, text='Diagram…', width=-1, state='disabled',
                                                command=lambda: self.show_diagram(details=True))
         self.detail_diagram_button.pack(side='right', padx=(6, 0))
+        self.detail_describe_button = ttk.Button(query_controls, text='Describe…', width=-1, state='disabled',
+                                                 command=lambda: self.show_description(details=True))
+        self.detail_describe_button.pack(side='right', padx=(6, 0))
         _wrap_control_groups(action_bar, query_controls, open_controls, align='e')
         ttk.Label(direction_bar, text="Show:").pack(side="left", padx=(0, 6))
         self.related_direction = tk.StringVar(value="Parent")
@@ -402,6 +420,55 @@ class Navigator(ttk.Frame):
                                            current=lambda: self._limit_revision == 0)
         self.editor.focus_set()
 
+    def inspect_row(self, *, details=False):
+        if details:
+            section = self.related_content
+            if section is None or section.grid is None:
+                return
+            grid, pane, table = section.grid, 'Detail', section.link.ref
+        else:
+            grid, pane, table = self.results, 'Master', self.controller.current_table
+        index = grid.selected_index()
+        if index is None:
+            return
+        if self.inspect_dialog is None or not self.inspect_dialog.winfo_exists():
+            self.inspect_dialog = InspectDialog(self)
+        self.inspect_dialog.display(grid, index, pane, table)
+
+    def inspect_shortcut(self, event):
+        if self.grid_shortcut_modified(event):
+            return
+        if event.widget is self.results:
+            self.inspect_row()
+        elif self.related_content is not None and event.widget is self.related_content.grid:
+            self.inspect_row(details=True)
+        return 'break'
+
+    def show_description(self, *, details=False):
+        if self.describe_dialog is None or not self.describe_dialog.winfo_exists():
+            self.describe_dialog = DescribeDialog(self, self.controller.load_description)
+        self.describe_dialog.details = details
+        self.update_describe()
+        self.describe_dialog.lift()
+
+    def selected_detail_table(self):
+        if self._links_ready and self.related_index is not None:
+            return self.links[self.related_index].ref
+        return None
+
+    def update_describe(self):
+        master = self.controller.describe_master_target
+        detail = self.selected_detail_table()
+        self.describe_button.configure(state='normal' if master else 'disabled')
+        self.detail_describe_button.configure(state='normal' if detail else 'disabled')
+        dialog = self.describe_dialog
+        if dialog is not None and dialog.winfo_exists():
+            dialog.display(detail if dialog.details else master)
+
+    def update_table_tools(self, message=None):
+        self.update_describe()
+        self.update_diagram(message)
+
     def show_diagram(self, *, details=False):
         if not self._links_ready or (details and self.related_index is None):
             return
@@ -415,7 +482,7 @@ class Navigator(ttk.Frame):
 
     def update_diagram(self, message=None):
         self.diagram_button.configure(state='normal' if self._links_ready else 'disabled')
-        detail_table = self.links[self.related_index].ref if self._links_ready and self.related_index is not None else None
+        detail_table = self.selected_detail_table()
         self.detail_diagram_button.configure(state='normal' if detail_table else 'disabled')
         dialog = self.diagram_dialog
         if dialog is None or not dialog.winfo_exists():
@@ -489,6 +556,7 @@ class Navigator(ttk.Frame):
                 ('f', 'Forward in navigation history'),
                 ('e', 'Return to Free SQL at the current cursor position'),
             )),
+            ('Master and Detail rows', (('i', 'Inspect the selected row'),)),
             ('Details only', (
                 ('o', 'Open the selected row using its primary key'),
                 ('Ctrl+o / Command+o' if mac else 'Ctrl+o',
@@ -531,6 +599,8 @@ class Navigator(ttk.Frame):
 
     def bind_grid_shortcuts(self, tree):
         bind = tree.bind_event if isinstance(tree, DataTable) else tree.bind
+        if isinstance(tree, DataTable):
+            bind('<Key-i>', self.inspect_shortcut)
         for key in ('c', 'C', 'e'):
             bind(f'<Key-{key}>', self.move_grid_focus)
         for key in ('n', 'p'):
@@ -828,6 +898,7 @@ class Navigator(ttk.Frame):
     def update_open_row(self, event=None):
         section = self.related_content
         selected = section.grid.selected_index() if section is not None and section.grid is not None else None
+        self.detail_inspect_button.configure(state='normal' if selected is not None else 'disabled')
         if section is not None and selected != section.row_selection:
             section.row_selection = selected
             section.row_selection_revision += 1
@@ -1017,6 +1088,8 @@ class Navigator(ttk.Frame):
         self.controller.reset_metadata()
 
     def show_reset_metadata(self, visit):
+        if self.describe_dialog is not None and self.describe_dialog.winfo_exists():
+            self.describe_dialog.display(None, force=True)
         self.refresh_model()
         self.completion.reset()
         if visit is not None and visit.rows is not None:
@@ -1036,12 +1109,13 @@ class Navigator(ttk.Frame):
         self.clear_sections()
         self.links = []
         self._links_ready = False
-        self.update_diagram()
+        self.update_table_tools()
         self.related_search.set(visit.search)
         self.related_direction.set(visit.direction)
         self._relationship_error = None
         self._startup_save_error = None
         self.results.show((), [])
+        self.inspect_button.configure(state='disabled')
         self.display_limit(visit.limit)
         self.history_buttons()
         self.related_list.heading("relationship", text="Relationship")
@@ -1053,7 +1127,7 @@ class Navigator(ttk.Frame):
             self._set_stage(self._relationship_error)
             self.clear_sections()
             ttk.Label(self.sections, text=self._relationship_error, wraplength=440).pack(anchor="w")
-            self.update_diagram(self._relationship_error)
+            self.update_table_tools(self._relationship_error)
 
         def metadata_ready(links):
             if visit.source_table is None:
@@ -1063,7 +1137,7 @@ class Navigator(ttk.Frame):
                 self.clear_sections()
                 ttk.Label(self.sections, text=self._relationship_error, wraplength=440).pack(anchor='w')
                 self._set_stage(self._relationship_error, timed=False)
-                self.update_diagram(self._relationship_error)
+                self.update_table_tools(self._relationship_error)
                 return
             self.related_list.heading('relationship', text=f'Relationships for {visit.source_table.display_table}')
             if hint := visit.relationship_key_hint():
@@ -1089,7 +1163,7 @@ class Navigator(ttk.Frame):
             if not self.rows:
                 self._set_stage("Query returned no rows.")
                 ttk.Label(self.sections, text="No rows selected.").pack(anchor="w")
-                self.update_diagram('No rows found. Relationships were not loaded.')
+                self.update_table_tools('No rows found. Relationships were not loaded.')
                 return
             if visit.selected_index is not None:
                 index = min(visit.selected_index, len(self.rows) - 1)
@@ -1104,11 +1178,11 @@ class Navigator(ttk.Frame):
             message = f'Error: {exc}'
             self.set_error_status(labels.get(visit.error_sqlstate, 'Query failed'), message)
             self._set_stage(message, timed=False)
-            self.update_diagram(f'Query failed: {exc}')
+            self.update_table_tools(f'Query failed: {exc}')
 
         self.controller.load_visit(
             visit, rows_ready=rows_ready, links_ready=metadata_ready,
-            defaults_ready=self.related_direction.set,
+            defaults_ready=self.related_direction.set, source_ready=self.update_describe,
             query_failed=query_failed,
             startup_save_failed=self.startup_save_failed if remember_sql else None,
             startup_saved=self.refresh_model,
@@ -1126,7 +1200,9 @@ class Navigator(ttk.Frame):
             self.select_row()
 
     def select_row(self, event=None):
-        signature = (self.results.selected_index(), self.related_index, self.limit.get())
+        selected_index = self.results.selected_index()
+        self.inspect_button.configure(state='normal' if selected_index is not None else 'disabled')
+        signature = (selected_index, self.related_index, self.limit.get())
         if event is not None and signature == self._last_selection:
             return
         self._last_selection = signature
@@ -1204,7 +1280,7 @@ class Navigator(ttk.Frame):
             self.save_navigation_default(self.links[index])
         self.clear_content()
         self.related_index = index
-        self.update_diagram()
+        self.update_table_tools()
         if index is not None:
             self.related_content = RelatedContent(self.sections, self.links[index])
             self.detail_title.configure(text=f'Table: {self.links[index].display_table}')

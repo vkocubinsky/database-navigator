@@ -29,7 +29,7 @@ class OrderDialog(tk.Toplevel):
         self.apply_callback = apply
         self.columns = columns
         self.saving = False
-        self.title(f'Order — {link.display_table}')
+        self.title(f'Sort order — {link.display_table}')
         self.transient(parent.winfo_toplevel())
         self.geometry('560x480')
         self.minsize(460, 350)

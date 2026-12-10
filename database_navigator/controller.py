@@ -229,6 +229,19 @@ class NavigationController:
     def test_connection(self, conninfo, password=None, **callbacks):
         self.submit(self.navigation.test_connection, (conninfo, password), **callbacks)
 
+    @property
+    def describe_master_target(self):
+        if self.current_table is not None:
+            return self.current_table
+        # Even an empty result can have a direct column origin. Resolve it only
+        # when requested, without starting relationship discovery for empty rows.
+        if self.visit is not None and self.visit.rows == []:
+            return next((oid for oid, _ in self.visit.origins if oid), None)
+        return None
+
+    def load_description(self, target, *, completed, failed, current):
+        self.submit(self.navigation.describe, (target,), completed, failed, current)
+
     def load_diagram(self, table=None, *, completed, failed, current):
         """Deliver the current visit's diagram while its relationship snapshot is valid."""
         visit = self.visit
@@ -253,7 +266,8 @@ class NavigationController:
         return candidate if candidate in visible else None
 
     def load_visit(self, visit, *, rows_ready, links_ready, defaults_ready,
-                   query_failed, metadata_failed, status, startup_save_failed=None, startup_saved=lambda: None):
+                   query_failed, metadata_failed, status, startup_save_failed=None, startup_saved=lambda: None,
+                   source_ready=lambda: None):
         current = self._navigation_current(lambda: True, selection=False)
 
         def metadata_ready(links):
@@ -327,6 +341,7 @@ class NavigationController:
                 visit.source_table, names = attributes
                 visit.source_columns = tuple(names.get(number) if table == oid else None
                                              for table, number in visit.origins)
+                source_ready()
                 load_relationships()
 
             self.submit(self.navigation.source_attributes, (oid,), resolved, metadata_failed, current)

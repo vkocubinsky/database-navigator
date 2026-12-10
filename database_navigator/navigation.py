@@ -223,6 +223,10 @@ class Navigation:
     def relationship_diagram(self, table) -> Future:
         return self._relationship_metadata(table, diagram=True)
 
+    def describe(self, target: TableRef | int) -> Future:
+        """Describe a resolved table or a result column's source OID."""
+        return self._read_metadata('describe', target)
+
     def primary_key(self, table, schema=None) -> Future:
         return self._read_metadata('primary_key', table, schema)
 
@@ -520,6 +524,11 @@ class _PostgresSession:
     def resolve_ref(self, table, generation):
         return self.metadata.resolve_table(self, table, generation)
 
+    def describe(self, target, generation):
+        ref = self.source_attributes(target, generation)[0] if isinstance(target, int) else target
+        table = self.metadata.table(self, ref, generation)
+        return self.metadata.description(self.data_access, table, generation)
+
     def table_details(self, table, generation):
         ref = table if isinstance(table, TableRef) else self.resolve_ref(table, generation)
         return self.metadata.details(self, ref, generation)
@@ -613,7 +622,7 @@ class _PostgresSession:
                 raise ValueError('Choose each column only once.')
             for name in names:
                 if name not in columns:
-                    raise ValueError(f'Column {name!r} no longer exists. Use “Choose columns…” or “Set sort order…”.')
+                    raise ValueError(f'Column {name!r} no longer exists. Use “Columns…” or “Sort…”.')
                 postgres_identifier(name)
         if any(direction not in ('ASC', 'DESC') for _, direction in order):
             raise ValueError('Sort direction must be ASC or DESC.')
